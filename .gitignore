@@ -17,6 +17,8 @@ _*.txt
 *_dump.txt
 *.mpack
 *.log
+em_assistant/data/_*.json
+em_assistant/data/_mailish_raw.json
 
 # .NET / MSBuild
 **/bin/

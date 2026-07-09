@@ -35,10 +35,20 @@ internal static class Program
             Application.SetCompatibleTextRenderingDefault(false);
 
             string? slot = null;
-            for (var i = 0; i < args.Length - 1; i++)
+            int? parentPid = null;
+            for (var i = 0; i < args.Length; i++)
             {
-                if (args[i] is "--slot" or "-s")
-                    slot = args[i + 1];
+                var a = args[i];
+                if ((a is "--slot" or "-s") && i + 1 < args.Length)
+                {
+                    slot = args[++i];
+                }
+                else if ((a is "--parent-pid" or "--pid") && i + 1 < args.Length
+                         && int.TryParse(args[i + 1], out var pid))
+                {
+                    parentPid = pid;
+                    i++;
+                }
             }
             slot ??= LoadPreferredSlot();
             slot ??= DefaultSlot;
@@ -50,7 +60,7 @@ internal static class Program
                 return;
             }
 
-            Application.Run(new AdvisorForm(slot));
+            Application.Run(new AdvisorForm(slot, parentPid));
         }
         catch (Exception ex)
         {
@@ -174,6 +184,9 @@ internal sealed class AdvisorForm : Form
     private string _lastMailFp = "";
     private string _lastTeam = "EM";
     private readonly System.Windows.Forms.Timer _pollTimer;
+    private readonly System.Windows.Forms.Timer? _parentWatchTimer;
+    private readonly int? _parentPid;
+    private bool _forceExit;
 
     private Point _gripStart;
     private Size _sizeStart;
@@ -191,9 +204,10 @@ internal sealed class AdvisorForm : Form
         public override string ToString() => Label;
     }
 
-    public AdvisorForm(string slot)
+    public AdvisorForm(string slot, int? parentPid = null)
     {
         _slot = slot;
+        _parentPid = parentPid;
         Text = "Sideline";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -204,6 +218,32 @@ internal sealed class AdvisorForm : Form
         ShowInTaskbar = true;
         MinimumSize = new Size(480, 360);
         DoubleBuffered = true;
+
+        // Always watch parent/game so closing the game cannot leave overlay orphaned.
+        _parentWatchTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+        _parentWatchTimer.Tick += (_, _) => CheckParentAlive();
+        _parentWatchTimer.Start();
+
+        if (_parentPid is int pid && pid > 0)
+        {
+            try
+            {
+                var parent = Process.GetProcessById(pid);
+                parent.EnableRaisingEvents = true;
+                parent.Exited += (_, _) =>
+                {
+                    void Go() => ExitBecauseParentGone();
+                    if (IsHandleCreated)
+                        BeginInvoke(Go);
+                    else
+                        ExitBecauseParentGone();
+                };
+            }
+            catch
+            {
+                // Parent missing at start — poll will catch it
+            }
+        }
 
         var title = BuildTitleBar();
         var toolbar = new Panel
@@ -1266,14 +1306,75 @@ internal sealed class AdvisorForm : Form
         box.ScrollToCaret();
     }
 
+    private void CheckParentAlive()
+    {
+        // Prefer explicit parent PID from plugin; else watch EsportsManager.exe
+        if (_parentPid is int pid && pid > 0)
+        {
+            try
+            {
+                using var p = Process.GetProcessById(pid);
+                if (!p.HasExited)
+                    return;
+            }
+            catch (ArgumentException)
+            {
+                // Process gone
+            }
+            catch
+            {
+                return;
+            }
+
+            ExitBecauseParentGone();
+            return;
+        }
+
+        // Standalone launch without --parent-pid: if game was up and then gone, stay;
+        // only auto-exit when we previously saw the game (set on first sight).
+        try
+        {
+            var games = Process.GetProcessesByName("EsportsManager");
+            var alive = false;
+            foreach (var g in games)
+            {
+                try
+                {
+                    if (!g.HasExited) { alive = true; break; }
+                }
+                finally { g.Dispose(); }
+            }
+            if (alive)
+                _sawGameProcess = true;
+            else if (_sawGameProcess)
+                ExitBecauseParentGone();
+        }
+        catch { /* ignore */ }
+    }
+
+    private bool _sawGameProcess;
+
+    private void ExitBecauseParentGone()
+    {
+        if (_forceExit || IsDisposed)
+            return;
+        _forceExit = true;
+        try { _parentWatchTimer?.Stop(); } catch { /* ignore */ }
+        try { _pollTimer.Stop(); } catch { /* ignore */ }
+        // Real exit — do not Hide() like the X button
+        Close();
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (e.CloseReason == CloseReason.UserClosing)
+        // X / hide only when user closes while game still running
+        if (!_forceExit && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
             Hide();
             return;
         }
+        try { _parentWatchTimer?.Stop(); } catch { /* ignore */ }
         base.OnFormClosing(e);
     }
 }

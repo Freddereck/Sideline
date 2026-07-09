@@ -324,8 +324,8 @@ def _leadership_ranking(roster: list) -> list[tuple[float, object]]:
             + lead_attr * 1.5
             + (18.0 if p.role == 4 else 0.0)
             + (6.0 if p.is_starter else 0.0)
-            - (12.0 if p.status in (1, 2, 3, 4) else 0.0)
-            - (8.0 if p.morale < 30 else 0.0)
+            - (12.0 if p.status <= 3 or p.physical_status in (0, 1) else 0.0)
+            - (8.0 if p.morale < 40 else 0.0)
         )
         scored.append((score, p))
     scored.sort(key=lambda x: x[0], reverse=True)

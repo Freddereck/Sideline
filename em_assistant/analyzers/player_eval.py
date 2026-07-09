@@ -5,12 +5,12 @@ from collections import Counter
 from ..models import PlayerProfile
 from ..save_loader import PLAYER_ATTR_NAMES, role_name
 
-# Attribute indices (PlayerAttributes)
+# Attribute indices — SlotData order = in-game profile panels (verified)
 A_SKILL, A_AWP, A_RIFLE, A_PISTOL = 0, 1, 2, 3
-A_REACTION, A_LEADER, A_CREATIVITY, A_TEAMWORK = 4, 5, 6, 7
-A_CONFLICT, A_MORALE, A_LOYALTY, A_GRENADES = 8, 9, 10, 11
-A_CLUTCH, A_TACTIC, A_PRODUCTIVITY, A_RESILIENCE = 12, 13, 14, 15
-A_VISION, A_HEALTH, A_STRENGTH, A_ENDURANCE = 16, 17, 18, 19
+A_GRENADES, A_CREATIVITY, A_CLUTCH, A_TACTIC = 4, 5, 6, 7
+A_LEADER, A_TEAMWORK, A_MORALE, A_CONFLICT = 8, 9, 10, 11
+A_PRODUCTIVITY, A_RESILIENCE, A_LOYALTY = 12, 13, 14
+A_REACTION, A_VISION, A_HEALTH, A_STRENGTH, A_ENDURANCE = 15, 16, 17, 18, 19
 
 TECHNICAL = (A_SKILL, A_AWP, A_RIFLE, A_PISTOL, A_GRENADES, A_CREATIVITY, A_CLUTCH, A_TACTIC)
 MENTAL = (A_LEADER, A_TEAMWORK, A_MORALE, A_CONFLICT, A_PRODUCTIVITY, A_RESILIENCE, A_LOYALTY)
@@ -124,18 +124,36 @@ def language_bonus(player: PlayerProfile, roster: list[PlayerProfile]) -> tuple[
 
 
 def status_modifier(player: PlayerProfile) -> tuple[float, str]:
-    status = player.status
-    name = player.status_name or f"#{status}"
-    table = {
-        1: (-18.0, f"статус: {name} — не готов к игре"),
-        2: (-20.0, f"статус: {name} — нужен физио/отдых"),
-        3: (-10.0, f"статус: {name} — риск ошибок"),
-        4: (-12.0, f"статус: {name} — мораль/замена"),
-        5: (-8.0, f"статус: {name} — снизить нагрузку"),
-        6: (6.0, f"статус: {name}"),
-        7: (2.0, f"статус: {name}"),
+    """Score impact from MentalStatusType + PhysicalStatusType."""
+    mental = player.status
+    mname = player.status_name or f"#{mental}"
+    phys = getattr(player, "physical_status", 4)
+    pname = getattr(player, "physical_status_name", "") or f"физ #{phys}"
+
+    mental_table = {
+        0: (-18.0, f"статус: {mname} — критичная мораль"),
+        1: (-14.0, f"статус: {mname} — выгорание, снизьте нагрузку"),
+        2: (-10.0, f"статус: {mname} — риск ошибок"),
+        3: (-12.0, f"статус: {mname} — мораль/замена"),
+        4: (-6.0, f"статус: {mname} — после поражения, следить"),
+        5: (2.0, f"статус: {mname}"),  # Focused / Сосред.
+        6: (4.0, f"статус: {mname}"),
+        7: (6.0, f"статус: {mname}"),
+        8: (8.0, f"статус: {mname}"),
+        9: (10.0, f"статус: {mname}"),
     }
-    return table.get(status, (0.0, f"статус: {name}"))
+    score, note = mental_table.get(mental, (0.0, f"статус: {mname}"))
+
+    if phys in (0, 1):  # injured / sick
+        score -= 20.0 if phys == 0 else 18.0
+        note = f"физика: {pname} — не готов к игре; {note}"
+    elif phys == 2:
+        score -= 8.0
+        note = f"физика: {pname}; {note}"
+    elif phys == 3:
+        note = f"физика: {pname}; {note}"
+
+    return score, note
 
 
 def attr_profile_bonus(

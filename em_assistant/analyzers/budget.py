@@ -139,7 +139,9 @@ def analyze_budget(save: SaveGame) -> list[Recommendation]:
 
     # Psychologist for morale
     has_psych = any(s.staff_type & 8 for s in staff)
-    weak_morale = [p for p in roster if p.morale < 30 or p.status in (3, 4, 5, 6, 7)]
+    weak_morale = [
+        p for p in roster if p.status <= 3 or p.physical_status in (0, 1)
+    ]
     if weak_morale:
         names = ", ".join(p.nick for p in weak_morale[:4])
         countries: list[str] = []

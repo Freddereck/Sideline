@@ -704,9 +704,9 @@ def _scout_filter_advice(
     weak_attrs = []
     for key, label in (
         (A_ENDURANCE, "Выносливость"),
-        (A_HEALTH, "Здоровье"),
-        (A_VISION, "Зрение"),
-        (A_RESILIENCE, "Стойкость"),
+        (A_HEALTH, "Иммунитет"),
+        (A_VISION, "Восприятие"),
+        (A_RESILIENCE, "Стрессоустойчивость"),
         (A_TEAMWORK, "Командная работа"),
         (A_LEADER, "Лидер"),
         (A_SKILL, "Навык"),

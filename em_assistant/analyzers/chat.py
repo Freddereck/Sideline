@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from ..models import DialogueMessage, Recommendation
+from ..models import DialogueMessage, MapPlayerStats, Recommendation
 from ..save_loader import SaveGame
 from .person_eval import choice_for_verdict, evaluate_person
+from .player_eval import explain_player_score, score_player
 
 
 def analyze_dialogues(save: SaveGame) -> list[Recommendation]:
@@ -47,7 +48,14 @@ def _analyze_one(save: SaveGame, msg: DialogueMessage) -> list[Recommendation]:
     choice_block = " | ".join(f"«{t}»" for t in choices[:3]) if choices else "—"
 
     verdict = evaluate_person(save, msg.person_key)
-    pick = choice_for_verdict(verdict.verdict if verdict else "DELAY", msg.choices)
+    # Playtime / bench topics need stats-driven choice, not generic SELL→loan
+    playtime = _is_playtime_topic(msg)
+    if playtime and msg.person_kind == 1:
+        pick, play_detail, play_meta = _playtime_advice(save, msg, verdict, choices)
+    else:
+        pick = choice_for_verdict(verdict.verdict if verdict else "DELAY", msg.choices)
+        play_detail = ""
+        play_meta = {}
 
     recs: list[Recommendation] = [
         Recommendation(
@@ -69,6 +77,17 @@ def _analyze_one(save: SaveGame, msg: DialogueMessage) -> list[Recommendation]:
             },
         )
     ]
+
+    if play_detail:
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="chat",
+                title=f"Игровое время: {msg.person_name}",
+                detail=play_detail,
+                meta={"kind": "playtime", "choice": pick, **play_meta},
+            )
+        )
 
     if verdict:
         role_line = f"{verdict.role}, OVR/оценка {verdict.overall or verdict.score:.0f}"
@@ -104,7 +123,7 @@ def _analyze_one(save: SaveGame, msg: DialogueMessage) -> list[Recommendation]:
         )
 
     topic_extra = _topic_context(save, msg, verdict)
-    if topic_extra:
+    if topic_extra and not play_detail:
         recs.append(
             Recommendation(
                 priority="medium",
@@ -114,6 +133,148 @@ def _analyze_one(save: SaveGame, msg: DialogueMessage) -> list[Recommendation]:
             )
         )
     return recs
+
+
+def _is_playtime_topic(msg: DialogueMessage) -> bool:
+    if msg.topic == 24:
+        return True
+    text = (msg.text or "").lower()
+    return any(
+        k in text
+        for k in (
+            "скамейк",
+            "игровое время",
+            "не сыграл",
+            "не сыграла",
+            "стартов",
+            "запас",
+            "бенч",
+        )
+    )
+
+
+def _pick_choice(choices: list[str], *needles: str, fallback_idx: int = 0) -> str:
+    if not choices:
+        return "выберите в игре"
+    low = [c.lower() for c in choices]
+    for i, t in enumerate(low):
+        if any(n in t for n in needles):
+            return f"«{choices[i]}»"
+    idx = min(fallback_idx, len(choices) - 1)
+    return f"«{choices[idx]}»"
+
+
+def _recent_player_maps(save: SaveGame, nick: str, limit: int = 8) -> list[MapPlayerStats]:
+    rows: list[MapPlayerStats] = []
+    for m in reversed(save.iter_map_results()):
+        for p in m.players or []:
+            if p.nick.lower() == nick.lower():
+                rows.append(p)
+                break
+        if len(rows) >= limit:
+            break
+    return list(reversed(rows))
+
+
+def _playtime_advice(
+    save: SaveGame,
+    msg: DialogueMessage,
+    verdict,
+    choices: list[str],
+) -> tuple[str, str, dict]:
+    """Should this bench player get starter minutes? Stats + roster comparison."""
+    player = save.get_player_by_nick(msg.person_key) or save.get_player_by_nick(
+        msg.person_name
+    )
+    if not player:
+        pick = _pick_choice(choices, "потерп", "время", "аренд", fallback_idx=1)
+        return pick, "Профиль не найден — нейтральный ответ.", {}
+
+    roster = save.get_roster()
+    starters = [p for p in roster if p.is_starter] or roster
+    score, _ = score_player(player, roster)
+    starter_scores = sorted(
+        ((score_player(p, roster)[0], p) for p in starters),
+        key=lambda x: x[0],
+    )
+    weak_score, weak = starter_scores[0] if starter_scores else (score, player)
+    avg_start = (
+        sum(s for s, _ in starter_scores) / len(starter_scores) if starter_scores else score
+    )
+
+    maps = _recent_player_maps(save, player.nick, 10)
+    if maps:
+        avg_adr = sum(p.adr for p in maps) / len(maps)
+        kd = sum(p.kills for p in maps) / max(1, sum(p.deaths for p in maps))
+        maps_n = len(maps)
+        form_bit = f"в {maps_n} недавних картах ср. ADR {avg_adr:.0f}, K/D {kd:.2f}"
+    else:
+        avg_adr = 0.0
+        kd = 0.0
+        maps_n = 0
+        form_bit = "в MapStats нет его строк — давно не в заявке / нет данных"
+
+    delta = score - weak_score
+    # Decision: SELL/REPLACE → don't promise starter on thin evidence
+    toxic_or_sell = bool(verdict and verdict.verdict in ("SELL", "REPLACE"))
+    solid_form = maps_n >= 2 and avg_adr >= 75 and kd >= 0.95
+    clear_upgrade = delta >= 8 or (delta >= 3 and solid_form and score >= avg_start - 2)
+
+    promote = (not toxic_or_sell and (delta >= 3 or (solid_form and score >= avg_start - 3))) or (
+        toxic_or_sell and clear_upgrade and solid_form
+    )
+    loan = (not promote) and (
+        toxic_or_sell
+        or score + 5 < avg_start
+        or player.morale < 40
+        or (maps_n >= 1 and kd < 0.85 and avg_adr < 80)
+    )
+    wait = not promote and not loan
+
+    if promote:
+        pick = _pick_choice(
+            choices,
+            "стартов",
+            "основ",
+            "обещаю",
+            "с этого момента",
+            fallback_idx=0,
+        )
+        action = (
+            f"СТОИТ ВЫХОД В ОСНОВУ вместо {weak.nick} "
+            f"(оценка {score:.0f} vs {weak_score:.0f}, Δ{delta:+.0f})."
+        )
+    elif loan:
+        pick = _pick_choice(choices, "аренд", "рассмотр", fallback_idx=1)
+        action = (
+            f"В основу не тянет (оценка {score:.0f}, ср. основы {avg_start:.0f}). "
+            f"Аренда/продажа лучше пустых обещаний."
+        )
+    else:
+        pick = _pick_choice(choices, "потерп", "время придёт", "подожд", fallback_idx=2)
+        action = (
+            f"Пока ждать: близко к запасу основы (оценка {score:.0f}, слабый старт "
+            f"{weak.nick} {weak_score:.0f}), но без явного апгрейда."
+        )
+
+    detail = (
+        f"{action} Слот: {'запас' if player.is_bench or not player.is_starter else 'основа'}; "
+        f"форма {player.skill:.0f}, {player.role_label}; {form_bit}. "
+        f"{explain_player_score(player, roster, short=True)} "
+        f"Ответ: {pick}."
+    )
+    meta = {
+        "promote": promote,
+        "loan": loan,
+        "wait": wait,
+        "score": score,
+        "weak_starter": weak.nick,
+        "weak_score": weak_score,
+        "maps": maps_n,
+        "avg_adr": round(avg_adr, 1),
+        "kd": round(kd, 2),
+    }
+    return pick, detail, meta
 
 
 def _topic_context(save: SaveGame, msg: DialogueMessage, verdict) -> str:

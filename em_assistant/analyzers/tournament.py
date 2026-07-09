@@ -139,7 +139,7 @@ def _lineup_note(save: SaveGame) -> tuple[str, dict[str, Any], bool]:
                 f"слабейший стартер {weak_starter.nick} {weak_score:.1f} — основу не ломать."
             )
     else:
-        note += " Запаса нет — не рискуйте статусами Болен/Травмирован/Устал."
+        note += " Запаса нет — не рискуйте статусами Болен/Травмирован."
 
     return (
         note,

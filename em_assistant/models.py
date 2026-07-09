@@ -18,14 +18,16 @@ class PlayerProfile:
     secondary_role: int = -1  # field[19]: 0 Entry, 1 Support, 2 Lurker, 8 2nd Sniper
     is_igl: bool = False  # field[23]
     salary: int = 0
-    morale: int = 50
+    morale: int = 50  # derived from MentalStatusType (GetMentalPercent)
     market_value: int = 0
     potential: int = 0
     # Атрибуты 0–19 из PlayerAttributes (Skill/AWP/.../Endurance), не карты
     map_skills: dict[int, float] = field(default_factory=dict)
-    language_skill: float = 0.0  # прокси сплочённости: Teamwork (7)
-    status: int = 7
-    status_name: str = "Активен"
+    language_skill: float = 0.0  # Teamwork attr (index 9)
+    status: int = 6  # MentalStatusType (default Calm)
+    status_name: str = "Спокоен"
+    physical_status: int = 4  # PhysicalStatusType (default Active)
+    physical_status_name: str = "Активен"
     is_starter: bool = False
     is_bench: bool = False
     contract_start: Optional[datetime] = None

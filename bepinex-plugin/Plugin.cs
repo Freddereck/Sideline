@@ -13,13 +13,14 @@ namespace EmAssistant;
 /// <summary>
 /// Launches EmAssistantOverlay.exe (WinForms lives outside BepInEx CoreCLR).
 /// F8 focuses/toggles the overlay window.
+/// Overlay is tied to the game PID so it exits when the game/console closes.
 /// </summary>
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
 public class Plugin : BasePlugin
 {
     public const string PluginGuid = "com.mderick.sideline";
     public const string PluginName = "Sideline";
-    public const string PluginVersion = "0.4.0";
+    public const string PluginVersion = "0.4.1";
     // Overlay picks preferred/newest save itself; do not hardcode a dead slot.
     public const string? SlotId = null;
 
@@ -35,6 +36,32 @@ public class Plugin : BasePlugin
 
         ClassInjector.RegisterTypeInIl2Cpp<HotkeyPoller>();
         AddComponent<HotkeyPoller>();
+
+        try
+        {
+            Application.quitting += (Il2CppSystem.Action)OnGameQuitting;
+        }
+        catch (Exception ex)
+        {
+            Log.LogWarning($"Could not hook Application.quitting: {ex.Message}");
+        }
+    }
+
+    public override bool Unload()
+    {
+        try
+        {
+            Application.quitting -= (Il2CppSystem.Action)OnGameQuitting;
+        }
+        catch { /* ignore */ }
+
+        StopOverlay();
+        return true;
+    }
+
+    private static void OnGameQuitting()
+    {
+        StopOverlay();
     }
 
     internal void EnsureOverlayRunning()
@@ -57,19 +84,47 @@ public class Plugin : BasePlugin
                 return;
             }
 
+            var parentPid = Process.GetCurrentProcess().Id;
+            var args = $"--parent-pid {parentPid}";
+            if (!string.IsNullOrWhiteSpace(SlotId))
+                args += $" --slot {SlotId}";
+
             var psi = new ProcessStartInfo
             {
                 FileName = exe,
-                Arguments = string.IsNullOrWhiteSpace(SlotId) ? "" : $"--slot {SlotId}",
+                Arguments = args,
                 WorkingDirectory = Path.GetDirectoryName(exe)!,
+                // Detached from game process tree (avoids exit hang); overlay
+                // still watches --parent-pid / EsportsManager and self-exits.
                 UseShellExecute = true,
             };
             Process.Start(psi);
-            Log.LogInfo($"Started overlay: {exe}");
+            Log.LogInfo($"Started overlay: {exe} (parent-pid={parentPid})");
         }
         catch (Exception ex)
         {
             Log.LogError($"Failed to start overlay: {ex.Message}");
+        }
+    }
+
+    internal static void StopOverlay()
+    {
+        foreach (var p in Process.GetProcessesByName("EmAssistantOverlay"))
+        {
+            try
+            {
+                if (p.HasExited)
+                    continue;
+                // Ask politely first (overlay treats this as real exit, not hide)
+                if (p.MainWindowHandle != IntPtr.Zero)
+                    p.CloseMainWindow();
+                if (!p.WaitForExit(1500) && !p.HasExited)
+                    p.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                try { p.Kill(entireProcessTree: true); } catch { /* ignore */ }
+            }
         }
     }
 
@@ -120,6 +175,16 @@ public class HotkeyPoller : MonoBehaviour
     {
         if (Input.GetKeyDown(KeyCode.F8))
             Plugin.Instance.ToggleOverlay();
+    }
+
+    private void OnDestroy()
+    {
+        Plugin.StopOverlay();
+    }
+
+    private void OnApplicationQuit()
+    {
+        Plugin.StopOverlay();
     }
 }
 

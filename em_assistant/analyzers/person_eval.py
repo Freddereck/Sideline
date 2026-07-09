@@ -337,8 +337,8 @@ def evaluate_player(save: SaveGame, player: PlayerProfile) -> PersonVerdict:
 
     reasons = [
         f"оценка {total:.1f} (средняя состава {avg:.1f})",
-        f"форма/skill {player.skill:.0f}, PR {player.overall:.0f}, роль {player.role_label}, {slot}",
-        f"мораль {player.morale}, {status_note}",
+        f"форма {player.skill:.0f}, PR {player.overall:.0f}, роль {player.role_label}, {slot}",
+        f"ментал {player.status_name} (~{player.morale}%), физика {player.physical_status_name}",
         attr_note,
         lang_note,
         f"зарплата {player.salary:,}",
@@ -357,14 +357,21 @@ def evaluate_player(save: SaveGame, player: PlayerProfile) -> PersonVerdict:
         or total >= avg + 8
     )
 
-    if player.status in (1, 2):
+    if player.physical_status in (0, 1):
         verdict, priority = "TRAIN", "high"
-        summary = f"{player.nick} не готов ({player.status_name}) — лечение/отдых, не основа."
+        summary = (
+            f"{player.nick} не готов ({player.physical_status_name}) — "
+            f"лечение/отдых, не основа."
+        )
         actions.append("Уберите из старта. Физио + отдых.")
-    elif player.morale < 25 and total < avg:
+    elif player.status <= 2 and total < avg:
         verdict, priority = "SELL", "high"
         summary = f"{player.nick} токсичен по морали и слаб по вкладу — продавать/заменять."
         actions.append("Ищите покупателя или замену роли.")
+    elif player.status <= 3 and total < avg - 3:
+        verdict, priority = "REPLACE", "medium"
+        summary = f"{player.nick} в плохом ментальном состоянии и ниже среднего."
+        actions.append("Психолог / разговор / ротация, иначе искать замену.")
     elif player.is_starter and total < avg - 5:
         verdict, priority = "REPLACE", "high"
         summary = f"{player.nick} тянет основу вниз."
@@ -462,8 +469,18 @@ def choice_for_verdict(verdict: str, choices: list) -> str:
         hit = find("конечно", "давайте", "соглас", "улучш", "без проблем", "да")
         return wrap(hit or texts[0])
     if verdict in ("REPLACE", "SELL", "DELAY"):
+        # Prefer soft delay / loan over accidental starter promise
         hit = find(
-            "когда придёт", "позже", "время", "в целом", "понял", "стабильности", "рассмотр"
+            "аренд",
+            "рассмотр",
+            "потерп",
+            "время придёт",
+            "когда придёт",
+            "позже",
+            "время",
+            "в целом",
+            "понял",
+            "стабильности",
         )
         return wrap(hit or texts[min(1, len(texts) - 1)])
     if verdict == "TRAIN":

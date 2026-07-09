@@ -15,8 +15,35 @@ def _strip_tags(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text or "")
 
 
+def _latest_contract_body(save: SaveGame, person_key: str, label: str) -> str:
+    """Newest contract-thread body for this person (for accept/walk phrases)."""
+    needle = (label or "").lower()
+    key = (person_key or "").lower()
+    best = None
+    best_ts = -1.0
+    for email in save.get_emails():
+        subj = _strip_tags(email.subject)
+        if "контракт" not in subj.lower():
+            continue
+        raw = (email.subject or "") + "\n" + (email.body or "")
+        hit = False
+        if needle and needle in _strip_tags(raw).lower():
+            hit = True
+        if key and key in raw.lower():
+            hit = True
+        if not hit:
+            continue
+        ts = email.date.timestamp() if email.date else 0.0
+        if ts >= best_ts:
+            best_ts = ts
+            best = email.body or ""
+    return _strip_tags(best or "")
+
+
 def _contract_action_line(save: SaveGame, offer) -> str:
     """One clear verb for an active contract offer."""
+    from .mail import _contract_accepted, _contract_walked_away
+
     person = save.get_staff_by_uid(offer.person_key) or save.get_player_by_uid(
         offer.person_key
     ) or save.get_player_by_nick(offer.person_key)
@@ -30,6 +57,14 @@ def _contract_action_line(save: SaveGame, offer) -> str:
 
     ask = offer.counter_salary or offer.salary
     months = offer.months
+    body = _latest_contract_body(save, offer.person_key, label)
+    if _contract_walked_away(body):
+        return f"{label}: СОРВАНО — новый оффер или другой игрок"
+    if _contract_accepted(body):
+        return (
+            f"{label}: ПОДТВЕРДИТЬ в письме ({ask:,}/{months}м) — игрок уже согласен"
+        )
+
     snap = save.get_budget_snapshot()
     fot = snap.monthly_salaries or 1
     share = ask / max(fot, 1)
@@ -55,54 +90,54 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
     offers = [o for o in save.get_transfer_offers() if o.is_active]
     unread = [e for e in save.get_emails() if not e.is_read]
 
-    # --- Horizon / next event ---
-    events = _upcoming_events(save)
-    next_event = events[0] if events else None
-    if next_event:
-        days = next_event["days"]
-        recs.append(
-            Recommendation(
-                priority="high" if days <= 7 else "medium",
-                category="now",
-                title=f"Горизонт: {next_event['title']} · через {days} дн.",
-                detail=(
-                    f"{next_event['detail'][:120]} "
-                    + (
-                        "До события: 1–2 точечных действия, основу не ломать."
-                        if days <= 10
-                        else "Дальнее событие — спокойно закрывайте штат/рынок."
-                    )
-                ),
-                meta={"kind": "horizon", **next_event},
-            )
-        )
-    else:
-        recs.append(
-            Recommendation(
-                priority="low",
-                category="now",
-                title="Горизонт: явного дедлайна в почте нет",
-                detail="Можно закрывать текущие задачи или скипнуть день.",
-                meta={"kind": "horizon", "days": None},
-            )
-        )
-
     do_now: list[str] = []
     wait: list[str] = []
     skip_ok = True
+    urgent_recs: list[Recommendation] = []
 
     # Chat
     if pending:
         skip_ok = False
         names = ", ".join(m.person_name for m in pending[:3])
         do_now.append(f"Чат: {names}")
-        recs.append(
+        urgent_recs.append(
             Recommendation(
                 priority="high",
                 category="now",
                 title=f"Сейчас: чат ({len(pending)})",
                 detail=f"Ждут ответа: {names}. Вкладка «Чат».",
                 meta={"kind": "action", "area": "chat"},
+            )
+        )
+
+    # Active contracts FIRST — confirm / counter beats tournament horizon
+    active_contracts = [o for o in save.get_contract_offers() if o.is_active]
+    if active_contracts:
+        skip_ok = False
+        lines = [_contract_action_line(save, o) for o in active_contracts[:4]]
+        do_now.append("Контракты: " + "; ".join(lines[:2]))
+        urgent_recs.append(
+            Recommendation(
+                priority="high",
+                category="now",
+                title=f"Сейчас: контракты ({len(active_contracts)})",
+                detail=" | ".join(lines),
+                meta={"kind": "action", "area": "contract", "lines": lines},
+            )
+        )
+
+    # Active transfer offers
+    if offers:
+        skip_ok = False
+        for o in offers[:3]:
+            do_now.append(f"Трансфер: {o.player_nick}")
+        urgent_recs.append(
+            Recommendation(
+                priority="high",
+                category="now",
+                title=f"Сейчас: трансферы ({len(offers)})",
+                detail="Закройте или контрите в «Трансферы» / почте.",
+                meta={"kind": "action", "area": "transfer"},
             )
         )
 
@@ -150,7 +185,6 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                         subj = f"{subj} – {label}" if subj else label
             mail_bits.append(subj[:70] or "?")
         detail = "; ".join(mail_bits)
-        # If scout — append first line of advice
         for e in actionable_unread[:2]:
             if "скаут" in _strip_tags(e.subject).lower():
                 from .mail import _analyze_scout_email
@@ -159,7 +193,7 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 if scout_recs and scout_recs[0].detail:
                     detail = scout_recs[0].title + " · " + scout_recs[0].detail[:160]
                 break
-        recs.append(
+        urgent_recs.append(
             Recommendation(
                 priority="high",
                 category="now",
@@ -169,36 +203,52 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
             )
         )
 
-    # Active transfer offers
-    if offers:
-        skip_ok = False
-        for o in offers[:3]:
-            do_now.append(f"Трансфер: {o.player_nick}")
+    # Horizon AFTER urgent actions — context only, never the lead when something is pending
+    events = _upcoming_events(save)
+    next_event = events[0] if events else None
+    if next_event:
+        days = next_event["days"]
+        if do_now:
+            # Soft context: don't scream over REFLEX confirm / transfers
+            recs.append(
+                Recommendation(
+                    priority="low",
+                    category="now",
+                    title=f"Потом: {next_event['title']} · через {days} дн.",
+                    detail="Сначала закройте дела выше, потом турнир/регистрация.",
+                    meta={"kind": "horizon", **next_event},
+                )
+            )
+        else:
+            recs.append(
+                Recommendation(
+                    priority="high" if days <= 7 else "medium",
+                    category="now",
+                    title=f"Горизонт: {next_event['title']} · через {days} дн.",
+                    detail=(
+                        f"{next_event['detail'][:120]} "
+                        + (
+                            "До события: 1–2 точечных действия, основу не ломать."
+                            if days <= 10
+                            else "Дальнее событие — спокойно закрывайте штат/рынок."
+                        )
+                    ),
+                    meta={"kind": "horizon", **next_event},
+                )
+            )
+    elif not do_now:
         recs.append(
             Recommendation(
-                priority="high",
+                priority="low",
                 category="now",
-                title=f"Сейчас: трансферы ({len(offers)})",
-                detail="Закройте или контрите в «Трансферы» / почте.",
-                meta={"kind": "action", "area": "transfer"},
+                title="Горизонт: явного дедлайна в почте нет",
+                detail="Можно закрывать текущие задачи или скипнуть день.",
+                meta={"kind": "horizon", "days": None},
             )
         )
 
-    # Active contracts — concrete verb per person
-    active_contracts = [o for o in save.get_contract_offers() if o.is_active]
-    if active_contracts:
-        skip_ok = False
-        lines = [_contract_action_line(save, o) for o in active_contracts[:4]]
-        do_now.append("Контракты: " + "; ".join(lines[:2]))
-        recs.append(
-            Recommendation(
-                priority="high",
-                category="now",
-                title=f"Сейчас: контракты ({len(active_contracts)})",
-                detail=" | ".join(lines),
-                meta={"kind": "action", "area": "contract", "lines": lines},
-            )
-        )
+    # Urgent cards lead the tab
+    recs[0:0] = urgent_recs
 
     # Sell candidates
     sell_bits = []
@@ -256,7 +306,11 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
             )
         )
     if not any(s.staff_type & 8 for s in staff):
-        weak = [p for p in roster if p.morale < 30 or p.status in (3, 4, 5, 6, 7)]
+        weak = [
+            p
+            for p in roster
+            if p.status <= 3 or p.physical_status in (0, 1)
+        ]
         if weak:
             prefer = list({p.country for p in weak if p.country})[:3]
             picks = recommend_staff_hire(

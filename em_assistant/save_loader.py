@@ -59,38 +59,39 @@ LEGACY_ROLE_NAMES = {
     5: "Lurker",
 }
 
+# MapType enum order (IL2CPP): Dust, Inferno, Mirage, Nuke, Overpass, Ancient, Anubis, (+Train)
 MAP_NAMES = {
-    0: "Mirage",
-    1: "Dust II",
-    2: "Inferno",
+    0: "Dust II",
+    1: "Inferno",
+    2: "Mirage",
     3: "Nuke",
-    4: "Ancient",
-    5: "Overpass",
+    4: "Overpass",
+    5: "Ancient",
     6: "Anubis",
     7: "Train",
 }
 
-# PlayerAttributes enum order (record[14][0] keys) — NOT map ratings.
-# Labels aligned with in-game scout filters / profile (RU UI).
+# PlayerAttributes keys in SlotData[9][14][0] — order matches in-game
+# profile panels (Технические → Ментальные → Физические), verified vs rafity UI.
 PLAYER_ATTR_NAMES = {
     0: "Skill",
     1: "AWP",
     2: "Rifle",
     3: "Pistol",
-    4: "Reaction",
-    5: "Leader",
-    6: "Creativity",
-    7: "Teamwork",
-    8: "Conflict",  # профиль: Конфликтность; в фильтрах скаута — Дружелюбие (инверсия смысла)
-    9: "MoraleAttr",
-    10: "Loyalty",
-    11: "Grenades",
-    12: "Clutch",
-    13: "Tactic",
-    14: "Productivity",
-    15: "Resilience",  # Стойкость
-    16: "Vision",  # Зрение
-    17: "Health",  # Здоровье / иммунитет
+    4: "Grenades",
+    5: "Creativity",
+    6: "Clutch",
+    7: "Tactic",
+    8: "Leader",
+    9: "Teamwork",
+    10: "MoraleAttr",
+    11: "Conflict",
+    12: "Productivity",
+    13: "StressResistance",
+    14: "Loyalty",
+    15: "Reaction",
+    16: "Vision",  # Восприятие / Eyesight
+    17: "Immunity",  # Иммунитет
     18: "Strength",
     19: "Endurance",
 }
@@ -114,17 +115,46 @@ SPONSOR_TYPE_NAMES = {
     14: "Travel",
 }
 
-# Player mood/status codes from SlotData[9][12][0]
-STATUS_NAMES = {
-    0: "Неизвестно",
-    1: "Болен",
-    2: "Травмирован",
-    3: "Нервничает",
-    4: "Несчастен",
-    5: "Устал",
-    6: "Счастлив",
-    7: "Активен",
+# MentalStatusType from SlotData[9][12][0] (game enum order)
+# UI short labels: Сосред. after MatchLoss, etc.
+MENTAL_STATUS_NAMES = {
+    0: "Сломлен",
+    1: "Выгор.",
+    2: "Раздраж.",
+    3: "Подавлен",
+    4: "Нервнич.",
+    5: "Сосред.",
+    6: "Спокоен",
+    7: "Счастлив",
+    8: "Мотивир.",
+    9: "Заряд.",
 }
+
+# Approximate GetMentalPercent(MentalStatusType) — 0..100 for scoring
+MENTAL_STATUS_PERCENT = {
+    0: 10,
+    1: 20,
+    2: 30,
+    3: 40,
+    4: 50,
+    5: 60,
+    6: 70,
+    7: 80,
+    8: 90,
+    9: 100,
+}
+
+# PhysicalStatusType from SlotData[9][13][0]
+PHYSICAL_STATUS_NAMES = {
+    0: "Травмирован",
+    1: "Болен",
+    2: "Отпуск",
+    3: "На ивенте",
+    4: "Активен",
+}
+
+# Back-compat alias (old wrong mapping pointed here)
+STATUS_NAMES = MENTAL_STATUS_NAMES
 
 # Negotiations locked for ~42 days after contract start (verified vs Papichulo)
 TRANSFER_LOCK_DAYS = 42
@@ -506,16 +536,26 @@ class SaveGame:
                     latest = _extract_latest_number(val[-1] if val else None)
                     if latest is not None:
                         map_skills[key] = latest
-                # Teamwork as chemistry proxy (Conflict #8 is NOT language)
-                if 7 in map_skills:
-                    language_skill = map_skills[7]
+                # Teamwork as chemistry proxy (index 9 in profile order)
+                if 9 in map_skills:
+                    language_skill = map_skills[9]
 
-        status = 7
+        status = 6  # MentalStatusType.Calm
         if len(record) > 12 and isinstance(record[12], list) and record[12]:
             try:
                 status = int(record[12][0])
             except (TypeError, ValueError):
-                status = 7
+                status = 6
+
+        physical_status = 4  # PhysicalStatusType.Active
+        if len(record) > 13 and isinstance(record[13], list) and record[13]:
+            try:
+                physical_status = int(record[13][0])
+            except (TypeError, ValueError):
+                physical_status = 4
+
+        # record[30] is not UI morale (often 0); derive from MentalStatusType
+        morale = MENTAL_STATUS_PERCENT.get(status, 70)
 
         contract_start = None
         contract_end = None
@@ -586,13 +626,17 @@ class SaveGame:
             is_igl=bool(record[23]) if len(record) > 23 else False,
             skill=float(record[22]) if len(record) > 22 and record[22] is not None else 0.0,
             salary=self._contract_salary(record),
-            morale=int(record[30]) if len(record) > 30 and record[30] is not None else 50,
+            morale=morale,
             market_value=market_value,
             potential=int(record[50]) if len(record) > 50 and isinstance(record[50], (int, float)) and record[50] > 0 else 0,
             map_skills=map_skills,
             language_skill=language_skill,
             status=status,
-            status_name=STATUS_NAMES.get(status, f"Статус #{status}"),
+            status_name=MENTAL_STATUS_NAMES.get(status, f"Ментал #{status}"),
+            physical_status=physical_status,
+            physical_status_name=PHYSICAL_STATUS_NAMES.get(
+                physical_status, f"Физика #{physical_status}"
+            ),
             is_starter=is_starter,
             is_bench=is_bench,
             contract_start=self._ts_to_dt(
@@ -1774,12 +1818,14 @@ class SaveGame:
         elif player.morale > 75:
             chance -= 10
 
-        # Status impact
-        if player.status in (1, 2):  # ill / injured
+        # Status impact (MentalStatusType + PhysicalStatusType)
+        if player.physical_status in (0, 1):  # injured / sick
             chance -= 8
-        elif player.status in (3, 4, 5):  # nervous / unhappy / tired
-            chance += 10
-        elif player.status == 6:  # happy
+        elif player.status <= 3:  # crushed..depressed
+            chance += 12
+        elif player.status == 4:  # nervous
+            chance += 6
+        elif player.status >= 7:  # happy+
             chance -= 8
 
         if player.team in (None, "", "Free"):
@@ -1901,4 +1947,8 @@ def player_role_label(player: PlayerProfile) -> str:
 
 
 def status_name(status_id: int) -> str:
-    return STATUS_NAMES.get(status_id, f"Статус #{status_id}")
+    return MENTAL_STATUS_NAMES.get(status_id, f"Ментал #{status_id}")
+
+
+def physical_status_name(status_id: int) -> str:
+    return PHYSICAL_STATUS_NAMES.get(status_id, f"Физика #{status_id}")
