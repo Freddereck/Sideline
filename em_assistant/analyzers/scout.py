@@ -1,0 +1,638 @@
+from __future__ import annotations
+
+from ..memory import player_history
+from ..models import PlayerProfile, Recommendation
+from ..save_loader import SaveGame, role_name
+from .person_eval import evaluate_player
+from .player_eval import (
+    A_AWP,
+    A_CLUTCH,
+    A_CREATIVITY,
+    A_ENDURANCE,
+    A_GRENADES,
+    A_HEALTH,
+    A_LEADER,
+    A_RESILIENCE,
+    A_RIFLE,
+    A_SKILL,
+    A_TEAMWORK,
+    A_VISION,
+    explain_player_score,
+    pick_weakest_roster_player,
+    score_player,
+)
+
+# In-game technical roles (scout filters). Primary[18]+secondary[19]+IGL flag[23].
+# Ideal lineup coverage (soft): 1 AWPer, 1 IGL, mix of Support/Lurker/Entry/2nd Sniper.
+LINEUP_TECH_NEEDS = (
+    ("AWPer", 1),
+    ("IGL", 1),
+    ("Support", 1),
+    ("Lurker", 1),
+    ("Entry", 1),
+)
+
+
+def analyze_scouting(save: SaveGame) -> list[Recommendation]:
+    roster = save.get_roster()
+    recs: list[Recommendation] = []
+
+    if not roster:
+        return [
+            Recommendation(
+                priority="medium",
+                category="scout",
+                title="Состав не найден",
+                detail="Невозможно определить, какие роли нужно усилить.",
+            )
+        ]
+
+    starters = [p for p in roster if p.is_starter] or roster
+    budget = save.transfer_spend_budget()
+    recs.append(_budget_gate_rec(budget))
+
+    replace_targets = _replacement_queue(save, roster, starters)
+    missing_specs = _missing_tech_roles(starters)
+
+    role_line = ", ".join(f"{p.nick}={p.role_label}" for p in starters)
+    recs.append(
+        Recommendation(
+            priority="low",
+            category="scout",
+            title="Роли основы (как в игре)",
+            detail=(
+                f"{role_line}. "
+                "В сейве: primary AWPer/Rifler + secondary Entry/Support/Lurker/2nd Sniper + флаг IGL."
+            ),
+            meta={"kind": "role_map", "lineup": [p.role_label for p in starters]},
+        )
+    )
+
+    if missing_specs:
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="scout",
+                title=f"Нужны роли: {', '.join(missing_specs)}",
+                detail=(
+                    "Ищите в скаутинге по техническим ролям игры: "
+                    "IGL, AWPer, Rifler, Support, Lurker, 2nd Sniper "
+                    "(часто как Rifler+Support / Rifler+Lurker / AWPer+Support). "
+                    f"Сейчас в основе не закрыто: {', '.join(missing_specs)}."
+                ),
+                meta={"kind": "specialty_gaps", "missing": missing_specs},
+            )
+        )
+
+    if replace_targets:
+        lines = []
+        for p, verdict in replace_targets[:3]:
+            lines.append(
+                f"{p.nick} ({p.role_label}, {verdict.verdict}, оценка {verdict.score:.0f})"
+            )
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="scout",
+                title=f"Кого меняем: {replace_targets[0][0].nick}",
+                detail=(
+                    "Очередь на выход из основы: "
+                    + "; ".join(lines)
+                    + ". Новые цели ниже привязаны к этим игрокам."
+                ),
+                meta={
+                    "kind": "replace_queue",
+                    "nicks": [p.nick for p, _ in replace_targets],
+                },
+            )
+        )
+
+    # Prefer bench rotation before buying
+    weakest = replace_targets[0][0] if replace_targets else pick_weakest_roster_player(
+        roster, starters_only=True
+    )
+    bench = save.get_bench()
+    if bench and weakest:
+        best_bench = max(bench, key=lambda p: score_player(p, roster)[0])
+        if score_player(best_bench, roster)[0] > score_player(weakest, roster)[0] + 2:
+            recs.append(
+                Recommendation(
+                    priority="high",
+                    category="scout",
+                    title=f"Сначала ротация: {best_bench.nick} с запаса",
+                    detail=(
+                        f"Запас уже сильнее {weakest.nick}. "
+                        f"Прежде чем покупать — поставьте {best_bench.nick} в основу. "
+                        f"{explain_player_score(best_bench, roster)}"
+                    ),
+                )
+            )
+
+    if budget["mode"] == "freeze":
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="scout",
+                title="Покупки заморожены — сначала финансы",
+                detail=(
+                    f"Баланс {budget['cash']:,}, ФОТ {budget['monthly_salaries']:,}/мес "
+                    f"(~{budget['runway_months']} мес.). "
+                    "Держите кэш на зарплаты; скаутинг — только шортлист без офферов."
+                ),
+            )
+        )
+        if weakest:
+            recs.append(_scout_filter_advice(save, weakest, starters, missing_specs))
+        return recs
+
+    # Build candidate pool from free agents (live market)
+    listings = save.get_transfer_listings(min_skill=72, limit=120)
+    # Ensure specialty pools are present (top-by-skill often misses Lurker/2nd Sniper)
+    for spec in missing_specs:
+        extra = save.get_transfer_listings(min_skill=65, limit=40, tech_role=spec)
+        have = {x.nick for x in listings}
+        for row in extra:
+            if row.nick not in have:
+                listings.append(row)
+                have.add(row.nick)
+    plans = _build_buy_plans(
+        save,
+        roster,
+        starters,
+        replace_targets,
+        missing_specs,
+        listings,
+        budget,
+        afford_only=True,
+    )
+    deferred = _build_buy_plans(
+        save,
+        roster,
+        starters,
+        replace_targets,
+        missing_specs,
+        listings,
+        {**budget, "available": max(int(budget["available"]), 50000)},
+        afford_only=False,
+    )
+
+    # Locked watchlist (recent transfers) — never as buy targets
+    locked_watch = _locked_watchlist(save, roster, replace_targets, missing_specs)
+    for rec in locked_watch[:3]:
+        recs.append(rec)
+
+    if plans:
+        for plan in plans[:6]:
+            recs.append(_plan_to_rec(save, plan, budget, deferred=False))
+    else:
+        # Show path: sell weak link → then buy
+        sale_bits = []
+        for out, verdict in replace_targets[:2]:
+            ask = save.suggest_sell_fee(out)
+            sale_bits.append(f"продать {out.nick} (цель fee ≥{ask:,})")
+        for plan in deferred[:4]:
+            if any(p["player"].nick == plan["player"].nick for p in plans):
+                continue
+            recs.append(_plan_to_rec(save, plan, budget, deferred=True, sale_hint="; ".join(sale_bits)))
+        if not deferred:
+            recs.append(
+                Recommendation(
+                    priority="medium",
+                    category="scout",
+                    title="Сильных доступных целей мало",
+                    detail=(
+                        "Свободный рынок не дал апгрейда под текущий бюджет/дыры. "
+                        "Смягчите фильтры или копите кэш. "
+                        "Не берите недавние трансферы из дайджеста — у них лок."
+                    ),
+                )
+            )
+
+    if weakest:
+        recs.append(_scout_filter_advice(save, weakest, starters, missing_specs))
+
+    top = save.get_team_standings(5)
+    if top:
+        recs.append(
+            Recommendation(
+                priority="low",
+                category="scout",
+                title="Ориентир топ-рейтинга",
+                detail="; ".join(f"{t.tag} r{t.rating}" for t in top),
+            )
+        )
+
+    return recs
+
+
+def _spec_attr_label(name: str) -> str:
+    return name
+
+
+def _attr(p: PlayerProfile, key: int) -> float:
+    return float(p.map_skills.get(key, 0.0))
+
+
+def _missing_tech_roles(starters: list[PlayerProfile]) -> list[str]:
+    missing: list[str] = []
+    for tech, need in LINEUP_TECH_NEEDS:
+        have = sum(1 for p in starters if p.covers_tech_role(tech))
+        if have < need:
+            missing.append(tech)
+    return missing
+
+
+# Back-compat alias used by roster.py
+def _missing_specialties(starters: list[PlayerProfile]) -> list[str]:
+    return _missing_tech_roles(starters)
+
+
+def _player_matches_need(player: PlayerProfile, need: str) -> bool:
+    if player.covers_tech_role(need):
+        return True
+    # Attribute fallback when secondary role empty but profile fits
+    if need == "AWPer" and _attr(player, A_AWP) >= 14 and player.role == 1:
+        return True
+    if need == "IGL" and player.is_igl:
+        return True
+    if need == "Support" and _attr(player, A_GRENADES) >= 14 and player.secondary_role in (-1, 1):
+        return player.secondary_role == 1 or _attr(player, A_GRENADES) >= 16
+    if need == "Lurker" and player.secondary_role == 2:
+        return True
+    if need == "Entry" and player.secondary_role == 0:
+        return True
+    if need == "2nd Sniper" and player.secondary_role == 8:
+        return True
+    return False
+
+
+def _filter_for_need(need: str) -> list[str]:
+    """In-game scout filter hints for a technical role."""
+    if need == "AWPer":
+        return ["Роль = AWPer", "AWP ≥ 12"]
+    if need == "IGL":
+        return ["Роль включает IGL / Лидер ≥ 12"]
+    if need == "Support":
+        return ["Роль = Support или Rifler+Support", "Гранаты ≥ 12"]
+    if need == "Lurker":
+        return ["Роль = Lurker или Rifler+Lurker", "Креативность ≥ 11"]
+    if need == "Entry":
+        return ["Роль = Entry или Rifler+Entry", "Винтовка ≥ 11", "Реакция ≥ 10"]
+    if need == "2nd Sniper":
+        return ["Роль = 2nd Sniper", "AWP ≥ 10", "Винтовка ≥ 10"]
+    if need == "Rifler":
+        return ["Роль = Rifler"]
+    return [f"Роль = {need}"]
+
+
+def _replacement_queue(
+    save: SaveGame,
+    roster: list[PlayerProfile],
+    starters: list[PlayerProfile],
+) -> list[tuple[PlayerProfile, object]]:
+    rows: list[tuple[PlayerProfile, object]] = []
+    for p in starters:
+        v = evaluate_player(save, p)
+        if v.verdict in ("SELL", "REPLACE", "BENCH"):
+            rows.append((p, v))
+    if not rows:
+        weak = pick_weakest_roster_player(roster, starters_only=True)
+        if weak:
+            rows.append((weak, evaluate_player(save, weak)))
+    rows.sort(key=lambda x: x[1].score)
+    return rows
+
+
+def _budget_gate_rec(budget: dict) -> Recommendation:
+    mode = budget["mode"]
+    label = {
+        "freeze": "стоп-покупки",
+        "careful": "осторожный режим",
+        "normal": "норма",
+        "aggressive": "можно усиливаться",
+    }.get(mode, mode)
+    return Recommendation(
+        priority="high" if mode in ("freeze", "careful") else "medium",
+        category="scout",
+        title=f"Бюджет трансферов: {budget['available']:,} ({label})",
+        detail=(
+            f"Касса {budget['cash']:,}, резерв ФОТ {budget['reserve']:,}, "
+            f"свободно на покупки ~{budget['available']:,}, "
+            f"запас ~{budget['runway_months']} мес. "
+            f"{'Не тратьте всё на fee — ЗП тоже жрёт runway.' if mode != 'freeze' else ''}"
+        ),
+        meta={"kind": "budget_gate", **budget},
+    )
+
+
+def _build_buy_plans(
+    save: SaveGame,
+    roster: list[PlayerProfile],
+    starters: list[PlayerProfile],
+    replace_targets: list[tuple[PlayerProfile, object]],
+    missing_specs: list[str],
+    listings: list,
+    budget: dict,
+    *,
+    afford_only: bool = True,
+) -> list[dict]:
+    available = int(budget.get("available") or 0)
+    plans: list[dict] = []
+    seen: set[str] = set()
+
+    def _affordable(price: int) -> bool:
+        if not afford_only:
+            return True
+        return price <= available
+
+    # 1) Specialty fills tied to weakest replaceable starter
+    primary_out = replace_targets[0][0] if replace_targets else None
+    for spec in missing_specs:
+        for listing in listings:
+            player = save.get_player_by_nick(listing.nick)
+            if not player or player.nick in seen:
+                continue
+            if player.transfer_locked or save.calendar_transfer_lock(player):
+                continue
+            if not _player_matches_need(player, spec):
+                continue
+            if not _affordable(listing.price):
+                continue
+            if not primary_out:
+                continue
+            out = primary_out
+            gain = score_player(player, roster, target_role=out.role)[0]
+            loss = score_player(out, roster)[0]
+            if gain <= loss + 2:
+                continue
+            power_delta = _power_delta(save, out, player)
+            plans.append(
+                {
+                    "player": player,
+                    "listing": listing,
+                    "replaces": out,
+                    "reason": f"закрыть {spec}",
+                    "spec": spec,
+                    "gain": gain - loss,
+                    "power_delta": power_delta,
+                    "score": gain,
+                }
+            )
+            seen.add(player.nick)
+            break
+
+    # 2) Straight upgrades for each SELL/REPLACE target
+    for out, _verdict in replace_targets[:3]:
+        loss = score_player(out, roster)[0]
+        best = None
+        for listing in listings:
+            player = save.get_player_by_nick(listing.nick)
+            if not player or player.nick in seen:
+                continue
+            if player.transfer_locked or save.calendar_transfer_lock(player):
+                continue
+            if not _affordable(listing.price):
+                continue
+            if _attr(out, A_TEAMWORK) < 7 and _attr(player, A_TEAMWORK) < 8:
+                continue
+            gain = score_player(player, roster, target_role=out.role)[0]
+            if gain <= loss + 4:
+                continue
+            power_delta = _power_delta(save, out, player)
+            cand = {
+                "player": player,
+                "listing": listing,
+                "replaces": out,
+                "reason": f"апгрейд вместо {out.nick}",
+                "spec": None,
+                "gain": gain - loss,
+                "power_delta": power_delta,
+                "score": gain,
+            }
+            if best is None or cand["gain"] > best["gain"]:
+                best = cand
+        if best:
+            plans.append(best)
+            seen.add(best["player"].nick)
+
+    plans.sort(
+        key=lambda p: (p.get("spec") is not None, p["gain"], p["power_delta"]),
+        reverse=True,
+    )
+    return plans
+
+
+def _power_delta(save: SaveGame, out: PlayerProfile, incoming: PlayerProfile) -> float:
+    """Rough team_power change if out starter replaced by incoming."""
+    return float(incoming.skill - out.skill)
+
+
+def _locked_watchlist(
+    save: SaveGame,
+    roster: list[PlayerProfile],
+    replace_targets: list[tuple[PlayerProfile, object]],
+    missing_specs: list[str],
+) -> list[Recommendation]:
+    recs: list[Recommendation] = []
+    out = replace_targets[0][0] if replace_targets else None
+    loss = score_player(out, roster)[0] if out else 0
+    for listing in save.get_completed_transfers():
+        player = save.get_player_by_nick(listing.nick)
+        if not player:
+            continue
+        if not (player.transfer_locked or save.calendar_transfer_lock(player)):
+            continue
+        unlock = player.transfer_unlock
+        useful = False
+        reason = "сильный профиль"
+        if out:
+            gain = score_player(player, roster, target_role=out.role)[0]
+            if gain > loss + 5:
+                useful = True
+                reason = f"апгрейд vs {out.nick}"
+        for spec in missing_specs:
+            if _player_matches_need(player, spec):
+                useful = True
+                reason = f"кандидат на {spec}"
+                break
+        if not useful:
+            continue
+        unlock_s = unlock.strftime("%d.%m.%Y") if unlock else "?"
+        recs.append(
+            Recommendation(
+                priority="low",
+                category="scout",
+                title=f"Шортлист (лок до {unlock_s}): {player.nick}",
+                detail=(
+                    f"НЕ предлагать оффер сейчас — переговоры недоступны до {unlock_s}. "
+                    f"{reason}. {explain_player_score(player, roster)}. "
+                    f"Последний переход: fee {listing.price:,}, ЗП {listing.salary:,}."
+                ),
+                meta={
+                    "nick": player.nick,
+                    "locked": True,
+                    "unlock": unlock_s,
+                    "watchlist": True,
+                },
+            )
+        )
+        if len(recs) >= 4:
+            break
+    return recs
+
+
+def _plan_to_rec(
+    save: SaveGame,
+    plan: dict,
+    budget: dict,
+    *,
+    deferred: bool = False,
+    sale_hint: str = "",
+) -> Recommendation:
+    player: PlayerProfile = plan["player"]
+    listing = plan["listing"]
+    replaces: PlayerProfile = plan["replaces"]
+    roster = save.get_roster()
+    chance = save.estimate_transfer_accept_chance(
+        player,
+        offer_fee=listing.price or player.market_value,
+        offer_salary=listing.salary or player.salary,
+    )
+    fair = save.suggest_buy_fee(player) or listing.price
+    hist = player_history(player.nick)
+    hist_bit = ""
+    if hist:
+        last = hist[-1]
+        kind = "аренда" if last.get("kind") == "loan" else "трансфер"
+        fee = int(last.get("fee") or 0)
+        hist_bit = (
+            f" Память: {kind} {last.get('from_team') or '?'}→{last.get('to_team') or '?'}"
+            + (f", fee {fee:,}" if fee else "")
+            + "."
+        )
+
+    d = float(plan.get("power_delta") or 0)
+    power_bit = (
+        f" Ожидаемый вклад в силу основы: {d:+.0f} к skill "
+        f"(турнирный шанс {'↑' if d >= 5 else 'чуть ↑' if d > 0 else 'без роста'})."
+    )
+
+    if deferred:
+        prefix = "После продажи/накопления"
+        afford = (
+            f" Сейчас свободно лишь {budget['available']:,}. "
+            + (f"Сначала: {sale_hint}. " if sale_hint else "")
+            + "Потом открывайте переговоры."
+        )
+        priority = "medium"
+    else:
+        prefix = "Цель"
+        afford = ""
+        if listing.price > budget["available"]:
+            afford = " Дорого для текущего резерва."
+        elif budget["mode"] == "careful":
+            afford = " Бюджет осторожный — один точечный трансфер."
+        priority = "high"
+
+    title_role = plan.get("spec") or player.role_label
+    return Recommendation(
+        priority=priority,
+        category="scout",
+        title=(
+            f"{prefix}: {player.nick} ({title_role}) → вместо {replaces.nick}"
+            + (f" · ~{chance}%" if not deferred else "")
+        ),
+        detail=(
+            f"Зачем: {plan['reason']}. Заменяем {replaces.nick} "
+            f"({replaces.role_label}, оценка {score_player(replaces, roster)[0]:.0f}). "
+            f"Кандидат: {player.role_label}. Прирост оценки +{plan['gain']:.1f}. "
+            f"{explain_player_score(player, roster, target_role=replaces.role)}. "
+            f"Рынок: {listing.from_team}, fee ~{listing.price:,} (справедл. ~{fair:,}), "
+            f"ЗП {listing.salary:,}, возраст {listing.age}. Шанс ~{chance}%."
+            f"{power_bit}{afford}{hist_bit}"
+        ),
+        meta={
+            "nick": player.nick,
+            "replaces": replaces.nick,
+            "reason": plan["reason"],
+            "spec": plan.get("spec"),
+            "chance": chance,
+            "score": round(plan["score"], 1),
+            "gain": round(plan["gain"], 1),
+            "price": listing.price,
+            "fair_fee": fair,
+            "locked": False,
+            "deferred": deferred,
+            "power_delta": round(d, 1),
+        },
+    )
+
+
+def _scout_filter_advice(
+    save: SaveGame,
+    weakest: PlayerProfile,
+    starters: list[PlayerProfile],
+    missing_specs: list[str],
+) -> Recommendation:
+    """Concrete in-game scout filter ranges based on roster gaps."""
+    avg_skill = sum(p.skill for p in starters) / max(len(starters), 1)
+    skill_min = max(int(weakest.skill) + 3, int(avg_skill) + 2, 50)
+    rifle_min = max(10, int(_attr(weakest, A_RIFLE)) + 1)
+    tw_min = max(9, int(_attr(weakest, A_TEAMWORK)) + 1)
+    end_min = max(8, int(_attr(weakest, A_ENDURANCE)) + 2)
+
+    snap = save.get_budget_snapshot()
+    budget = save.transfer_spend_budget()
+    price_max = max(5000, min(int(budget["available"] or snap.cash // 4), 40000))
+    sal_max = max(4000, min(int(snap.monthly_salaries * 0.25) + 2000, 15000))
+
+    filters = [
+        "Клуб: без клуба / свободный агент",
+        f"Навык (Skill) ≥ {skill_min}",
+        f"Винтовка ≥ {rifle_min}",
+        f"Командная работа ≥ {tw_min}",
+        f"Выносливость ≥ {end_min}",
+        f"Зарплата 0–{sal_max:,}",
+        f"Цена 0–{price_max:,}",
+        "Возраст 16–26 (потенциал) или шире",
+    ]
+    for spec in missing_specs:
+        filters.extend(_filter_for_need(spec))
+
+    weak_attrs = []
+    for key, label in (
+        (A_ENDURANCE, "Выносливость"),
+        (A_HEALTH, "Здоровье"),
+        (A_VISION, "Зрение"),
+        (A_RESILIENCE, "Стойкость"),
+        (A_TEAMWORK, "Командная работа"),
+        (A_LEADER, "Лидер"),
+        (A_SKILL, "Навык"),
+    ):
+        vals = [_attr(p, key) for p in starters if key in p.map_skills]
+        if vals and sum(vals) / len(vals) < 9:
+            weak_attrs.append(label)
+
+    note = ""
+    if weak_attrs:
+        note = f" В основе проседают: {', '.join(weak_attrs)} — поднимите эти ползунки."
+
+    return Recommendation(
+        priority="high",
+        category="scout",
+        title="Фильтры скаутинга (как в игре)",
+        detail=(
+            f"Откройте Скаутинг → Фильтры. Для замены {weakest.nick} ({weakest.role_label}): "
+            + "; ".join(dict.fromkeys(filters))
+            + ". Технические роли в UI: IGL, AWPer, Rifler, Support, Lurker, 2nd Sniper "
+            "(часто комбинации Rifler+…). "
+            f"Ментальное: Дружелюбие = низкая конфликтность.{note}"
+        ),
+        meta={
+            "kind": "filters",
+            "skill_min": skill_min,
+            "price_max": price_max,
+            "salary_max": sal_max,
+            "missing_specs": missing_specs,
+        },
+    )

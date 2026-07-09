@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Local dumps / scratch (may contain save data)
+_*.txt
+*_dump.txt
+*.mpack
+*.log
+
+# .NET / MSBuild
+**/bin/
+**/obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local runtime / personal notes (not for public)
+Local/
+.tmp/
+.cache/
+docs/private/
+
+# Do not ship game binaries or BepInEx interop
+*.dll
+*.exe
+*.pdb
+!**/packages/**/*.dll
+
+# NuGet
+*.nupkg
+project.lock.json
+artifacts/

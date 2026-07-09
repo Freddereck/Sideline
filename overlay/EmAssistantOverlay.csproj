@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>EmAssistantOverlay</AssemblyName>
+    <RootNamespace>EmAssistant.Overlay</RootNamespace>
+    <Version>0.4.0</Version>
+    <ApplicationIcon />
+  </PropertyGroup>
+</Project>

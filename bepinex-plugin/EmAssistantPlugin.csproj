@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>EmAssistantPlugin</AssemblyName>
+    <Description>Sideline overlay launcher for Esports Manager 2026 · mderick.dev</Description>
+    <Version>0.4.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <GameDir>$(MSBuildProjectDirectory)\..\..\</GameDir>
+    <BepInExDir>$(GameDir)BepInEx</BepInExDir>
+    <OutputPath>$(BepInExDir)\plugins\$(AssemblyName)\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <Target Name="CheckInteropExists" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(BepInExDir)\interop\UnityEngine.CoreModule.dll')"
+           Text="BepInEx interop не сгенерирован. Запусти игру один раз с BepInEx." />
+  </Target>
+
+  <ItemGroup Condition="Exists('$(BepInExDir)\interop\UnityEngine.CoreModule.dll')">
+    <Reference Include="BepInEx.Core">
+      <HintPath>$(BepInExDir)\core\BepInEx.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="BepInEx.Unity.IL2CPP">
+      <HintPath>$(BepInExDir)\core\BepInEx.Unity.IL2CPP.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppInterop.Runtime">
+      <HintPath>$(BepInExDir)\core\Il2CppInterop.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Il2Cppmscorlib">
+      <HintPath>$(BepInExDir)\interop\Il2Cppmscorlib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(BepInExDir)\interop\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(BepInExDir)\interop\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(BepInExDir)\interop\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- After build: copy overlay exe + deps next to plugin -->
+  <Target Name="CopyOverlay" AfterTargets="Build">
+    <PropertyGroup>
+      <OverlayOut>$(MSBuildProjectDirectory)\..\overlay\bin\Release\net6.0-windows\</OverlayOut>
+    </PropertyGroup>
+    <ItemGroup Condition="Exists('$(OverlayOut)EmAssistantOverlay.exe')">
+      <OverlayFiles Include="$(OverlayOut)*.dll" />
+      <OverlayFiles Include="$(OverlayOut)*.exe" />
+      <OverlayFiles Include="$(OverlayOut)*.json" />
+    </ItemGroup>
+    <Copy Condition="Exists('$(OverlayOut)EmAssistantOverlay.exe')"
+          SourceFiles="@(OverlayFiles)"
+          DestinationFolder="$(OutputPath)"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
