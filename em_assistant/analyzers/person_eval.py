@@ -148,7 +148,31 @@ def evaluate_staff_member(save: SaveGame, person: StaffProfile) -> PersonVerdict
         reasons.append(f"на рынке без клуба сильнее: {better_free}")
 
     # Verdict logic
-    if person.overall < 40 or (redundant and person.overall < 70):
+    # Fresh hire lock: cannot fire/transfer yet — don't scream REPLACE
+    locked = bool(getattr(person, "transfer_locked", False))
+    unlock = getattr(person, "transfer_unlock", None)
+    if locked and unlock and save.current_date:
+        unlock_s = unlock.strftime("%d.%m.%Y")
+        if person.overall < 70:
+            verdict = "DELAY"
+            priority = "medium"
+            summary = (
+                f"{person.display_name} ({role}, OVR {person.overall:.0f}) — слабее рынка, "
+                f"но лок до {unlock_s}: уволить/продать нельзя. Не продлевайте ЗП; "
+                f"готовьте замену к разлоку."
+            )
+            actions.append(f"До {unlock_s} — только ждать / не улучшать контракт.")
+            if better_free:
+                actions.append(f"К разлоку: наймите сильнее (на рынке {better_free}+).")
+            reasons.append(f"лок штата до {unlock_s}")
+        else:
+            verdict = "KEEP"
+            priority = "low"
+            summary = (
+                f"{person.display_name} — нормальный {role}. Лок до {unlock_s}."
+            )
+            actions.append("Держать, лок не трогать.")
+    elif person.overall < 40 or (redundant and person.overall < 70):
         verdict = "REPLACE"
         priority = "high"
         summary = (
@@ -223,8 +247,8 @@ def evaluate_staff_member(save: SaveGame, person: StaffProfile) -> PersonVerdict
         actions.append("Не улучшайте контракт. Ищите замену.")
 
     market_note = ""
-    shortlist = _staff_market_shortlist(save, person, limit=4)
-    if better_free:
+    shortlist = _staff_market_shortlist(save, person, limit=4) if not locked else []
+    if better_free and not locked:
         market_note = (
             f"Рынок: {better_free} свободных с OVR выше "
             f"({person.overall:.0f}+) на эту роль."
@@ -233,6 +257,11 @@ def evaluate_staff_member(save: SaveGame, person: StaffProfile) -> PersonVerdict
         lines = [_format_staff_candidate(c, person) for c in shortlist]
         market_note = (market_note + " " if market_note else "") + (
             "Кого брать: " + " || ".join(lines)
+        )
+    if locked and unlock:
+        market_note = (
+            (market_note + " " if market_note else "")
+            + f"Лок до {unlock.strftime('%d.%m.%Y')} — замену готовить, не увольнять сейчас."
         )
 
     top_skills = sorted(person.skills.items(), key=lambda x: x[1], reverse=True)[:4]
@@ -262,6 +291,8 @@ def evaluate_staff_member(save: SaveGame, person: StaffProfile) -> PersonVerdict
             "better_free": better_free,
             "peer_median": round(peer_med, 1),
             "role_skill": round(role_skill, 1),
+            "locked": locked,
+            "unlock": unlock.strftime("%d.%m.%Y") if unlock and locked else None,
             "shortlist": [
                 {
                     "name": c.display_name,
@@ -567,33 +598,94 @@ def _extract_staff_skill(val) -> Optional[float]:
     return _extract_latest_number(val)
 
 
-def _staff_market_shortlist(
-    save: SaveGame, person: StaffProfile, *, limit: int = 4
+def recommend_staff_hire(
+    save: SaveGame,
+    staff_type: int,
+    *,
+    min_ovr: float = 70.0,
+    max_salary: int | None = None,
+    prefer_countries: list[str] | None = None,
+    limit: int = 4,
 ) -> list[StaffProfile]:
-    """Top free agents for the same staff role, OVR clearly above current."""
-    threshold = person.overall + 8
-    role_keys = []
-    for bit, keys in ROLE_SKILL_KEYS.items():
-        if person.staff_type & bit:
-            role_keys = keys
-            break
+    """Best free-agent hires for a staff role (CFO=64, Psychologist=8, …).
+
+    Floor: never recommend OVR < 70 for key roles (CFO/psych/coach) — mid 50s
+    like Ella Harris must not appear as 'кого брать'.
+    """
+    # Hard quality floor so we never contradict ourselves after hire
+    floor = {
+        64: 75.0,  # CFO
+        8: 70.0,  # Psychologist
+        1: 70.0,  # Coach
+        4: 65.0,  # Scout
+    }.get(staff_type, 65.0)
+    min_ovr = max(min_ovr, floor)
+    role_keys = ROLE_SKILL_KEYS.get(staff_type, [])
+    prefer = {c.lower() for c in (prefer_countries or []) if c}
     scored: list[tuple[float, StaffProfile]] = []
     for record in save.slot_data[21]:
         cand = _parse_free_staff_record(record)
-        if not cand:
+        if not cand or not (cand.staff_type & staff_type):
             continue
-        if not (cand.staff_type & person.staff_type):
+        if cand.overall < min_ovr:
             continue
-        if cand.overall < threshold:
+        ask = cand.salary or max(2000, int(cand.overall * 80))
+        if max_salary is not None and ask > max_salary:
             continue
         role_skill = 0.0
         if role_keys:
             vals = [cand.skills[k] for k in role_keys if k in cand.skills]
             role_skill = sum(vals) / len(vals) if vals else 0.0
         rank = cand.overall * 0.7 + role_skill * 2.0
+        if prefer and (cand.country or "").lower() in prefer:
+            rank += 8.0
         scored.append((rank, cand))
     scored.sort(key=lambda x: x[0], reverse=True)
     return [c for _, c in scored[:limit]]
+
+
+def format_hire_shortlist(
+    candidates: list[StaffProfile],
+    *,
+    staff_type: int,
+    limit: int = 3,
+) -> str:
+    """One-line actionable shortlist for UI."""
+    if not candidates:
+        return "На рынке нет подходящих FA — снизьте порог OVR или поднимите бюджет ЗП."
+    role_keys = ROLE_SKILL_KEYS.get(staff_type, [])
+    bits = []
+    for cand in candidates[:limit]:
+        ask = cand.salary or max(2000, int(cand.overall * 80))
+        top = sorted(
+            ((k, v) for k, v in cand.skills.items() if not role_keys or k in role_keys),
+            key=lambda x: x[1],
+            reverse=True,
+        )[:2]
+        skill_bit = (
+            ", ".join(f"{SKILL_LABELS.get(k, f'#{k}')} {v:.0f}" for k, v in top)
+            if top
+            else ""
+        )
+        bits.append(
+            f"{cand.display_name} (OVR {cand.overall:.0f}, {cand.country or '?'}, "
+            f"ЗП ~{ask:,}"
+            + (f", {skill_bit}" if skill_bit else "")
+            + ")"
+        )
+    return " → ".join(bits) if len(bits) == 1 else "; ".join(bits)
+
+
+def _staff_market_shortlist(
+    save: SaveGame, person: StaffProfile, *, limit: int = 4
+) -> list[StaffProfile]:
+    """Top free agents for the same staff role, OVR clearly above current."""
+    return recommend_staff_hire(
+        save,
+        person.staff_type,
+        min_ovr=person.overall + 8,
+        limit=limit,
+    )
 
 
 def _format_staff_candidate(cand: StaffProfile, current: StaffProfile) -> str:

@@ -357,3 +357,125 @@ def player_history(nick: str) -> list[dict]:
 def lookup_player_intel(nick: str) -> Optional[dict]:
     data = load_market_intel()
     return data.get("players", {}).get(nick)
+
+
+# --- Sponsor rejections (media / category / etc.) ---
+
+def load_sponsor_intel() -> dict:
+    data = load_market_intel()
+    return data.setdefault(
+        "sponsors",
+        {"rejections": [], "updated_at": None},
+    )
+
+
+def record_sponsor_rejection(
+    *,
+    sponsor: str,
+    reason: str,
+    reason_code: str,
+    slot: str = "",
+    email_date: str | None = None,
+) -> bool:
+    """Persist a sponsor rejection. Returns True if newly added."""
+    data = load_market_intel()
+    block = data.setdefault("sponsors", {"rejections": [], "updated_at": None})
+    rejections: list = block.setdefault("rejections", [])
+    sid = f"{sponsor}|{reason_code}|{email_date or ''}"
+    if any(r.get("id") == sid for r in rejections):
+        return False
+    rejections.append(
+        {
+            "id": sid,
+            "sponsor": sponsor,
+            "reason": reason,
+            "reason_code": reason_code,
+            "slot": slot,
+            "email_date": email_date,
+            "recorded_at": _now_iso(),
+        }
+    )
+    if len(rejections) > 200:
+        block["rejections"] = rejections[-200:]
+    block["updated_at"] = _now_iso()
+    save_market_intel(data)
+    return True
+
+
+def recent_sponsor_rejections(limit: int = 10) -> list[dict]:
+    data = load_market_intel()
+    rows = list((data.get("sponsors") or {}).get("rejections") or [])
+    rows.sort(
+        key=lambda r: r.get("email_date") or r.get("recorded_at") or "",
+        reverse=True,
+    )
+    return rows[:limit]
+
+
+def media_rejection_count(limit_scan: int = 50) -> int:
+    return sum(
+        1
+        for r in recent_sponsor_rejections(limit_scan)
+        if r.get("reason_code") == "media"
+    )
+
+
+def ingest_sponsor_rejections_from_save(save: SaveGame) -> int:
+    """Scan sponsor proposal mails for rejection reasons; persist locally."""
+    added = 0
+    for email in save.get_emails():
+        subj = re.sub(r"<[^>]+>", "", email.subject or "").lower()
+        if "спонсорск" not in subj and "sponsorship" not in subj:
+            continue
+        body = re.sub(r"<[^>]+>", "", email.body or "")
+        low = body.lower()
+        # Outgoing proposals we sent — skip
+        if "будем рады обсудить" in low or "рады обсудить потенциальное" in low:
+            continue
+        sponsor = _sponsor_name_from_mail(email)
+        email_date = email.date.isoformat() if email.date else None
+        reason_code = ""
+        reason = ""
+        if "медийн" in low or "охватом" in low or "media presence" in low:
+            reason_code = "media"
+            reason = "нужно сильнее медийное присутствие / охват"
+        elif "уже есть активный контракт" in low or "категории" in low:
+            reason_code = "category_taken"
+            reason = "категория уже занята другим спонсором"
+        elif "спасибо за вашу заявку" in low and (
+            "однако" in low or "хотя" in low or "не можем" in low
+        ):
+            reason_code = "rejected"
+            reason = "заявка отклонена"
+        if not reason_code:
+            continue
+        if record_sponsor_rejection(
+            sponsor=sponsor or "?",
+            reason=reason,
+            reason_code=reason_code,
+            slot=save.slot_id,
+            email_date=email_date,
+        ):
+            added += 1
+    return added
+
+
+def _sponsor_name_from_mail(email) -> str:
+    """Best-effort sponsor name from sender / signature."""
+    sender = getattr(email, "sender", None) or getattr(email, "from_name", None) or ""
+    sender = re.sub(r"<[^>]+>", "", str(sender)).strip()
+    if sender and "@" not in sender and len(sender) < 40:
+        return sender
+    body = re.sub(r"<[^>]+>", "", getattr(email, "body", "") or "")
+    m = re.search(
+        r"(?:С уважением|Искренне|Best regards|Sincerely)[, ]*\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9 \-]{1,40})",
+        body,
+        re.I,
+    )
+    if m:
+        return m.group(1).strip()
+    # From address local-part domain brand
+    m = re.search(r"@([a-z0-9\-]+)\.", str(sender), re.I)
+    if m:
+        return m.group(1).capitalize()
+    return ""

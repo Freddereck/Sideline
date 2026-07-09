@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
-from ..memory import recent_moves
+from ..memory import recent_moves, media_rejection_count
 from ..models import Recommendation
 from ..save_loader import SaveGame
 from .person_eval import evaluate_player, evaluate_staff_member
@@ -13,6 +13,35 @@ from .scout import _missing_tech_roles
 
 def _strip_tags(text: str) -> str:
     return re.sub(r"<[^>]+>", "", text or "")
+
+
+def _contract_action_line(save: SaveGame, offer) -> str:
+    """One clear verb for an active contract offer."""
+    person = save.get_staff_by_uid(offer.person_key) or save.get_player_by_uid(
+        offer.person_key
+    ) or save.get_player_by_nick(offer.person_key)
+    label = (
+        person.display_name
+        if person and hasattr(person, "display_name")
+        else (person.nick if person else offer.person_key[:8])
+    )
+    if person and getattr(person, "retired", False):
+        return f"{label}: ОТКАЗАТЬ (завершил карьеру) — ищите другого"
+
+    ask = offer.counter_salary or offer.salary
+    months = offer.months
+    snap = save.get_budget_snapshot()
+    fot = snap.monthly_salaries or 1
+    share = ask / max(fot, 1)
+    mid = int((offer.salary + ask) / 2) if offer.salary and ask > offer.salary else int(ask * 0.75)
+
+    if ask >= fot * 0.9:
+        return f"{label}: ОТКАЗАТЬ (ЗП {ask:,}/{months}м ≈ весь ФОТ)"
+    if ask >= fot * 0.5 or (offer.counter_salary and offer.counter_salary > offer.salary):
+        return f"{label}: КОНТР ~{mid:,}/{max(months, 18)}м (их {ask:,})"
+    if offer.we_initiated and not offer.counter_salary and offer.negotiation_round <= 1:
+        return f"{label}: ЖДАТЬ ОТВЕТА (наш {ask:,}/{months}м)"
+    return f"{label}: ПРИНЯТЬ ({ask:,}/{months}м, {share:.0%} ФОТ)"
 
 
 def analyze_now(save: SaveGame) -> list[Recommendation]:
@@ -37,12 +66,11 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 category="now",
                 title=f"Горизонт: {next_event['title']} · через {days} дн.",
                 detail=(
-                    f"{next_event['detail']} "
+                    f"{next_event['detail'][:120]} "
                     + (
-                        "До события есть время на 1–2 точечных действия (продажа/скаут/почта), "
-                        "потом лучше не ломать основу."
+                        "До события: 1–2 точечных действия, основу не ломать."
                         if days <= 10
-                        else "Дальнее событие — можно спокойно закрывать штат/рынок."
+                        else "Дальнее событие — спокойно закрывайте штат/рынок."
                     )
                 ),
                 meta={"kind": "horizon", **next_event},
@@ -54,10 +82,7 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 priority="low",
                 category="now",
                 title="Горизонт: явного дедлайна в почте нет",
-                detail=(
-                    "Можно закрывать текущие задачи или скипнуть день, "
-                    "если нет чата/офферов/непрочитанного."
-                ),
+                detail="Можно закрывать текущие задачи или скипнуть день.",
                 meta={"kind": "horizon", "days": None},
             )
         )
@@ -70,18 +95,18 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
     if pending:
         skip_ok = False
         names = ", ".join(m.person_name for m in pending[:3])
-        do_now.append(f"Ответить в чате: {names}")
+        do_now.append(f"Чат: {names}")
         recs.append(
             Recommendation(
                 priority="high",
                 category="now",
                 title=f"Сейчас: чат ({len(pending)})",
-                detail=f"Ждут ответа: {names}. Открой вкладку «Чат».",
+                detail=f"Ждут ответа: {names}. Вкладка «Чат».",
                 meta={"kind": "action", "area": "chat"},
             )
         )
 
-    # Unread actionable mail (not digests)
+    # Unread actionable mail
     actionable_unread = [
         e
         for e in unread
@@ -90,54 +115,90 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
         or "контракт" in _strip_tags(e.subject).lower()
         or "турнир" in _strip_tags(e.subject).lower()
         or "квалификац" in _strip_tags(e.subject).lower()
+        or "спонсор" in _strip_tags(e.subject).lower()
     ]
     if actionable_unread:
         skip_ok = False
-        do_now.append(f"Почта: {len(actionable_unread)} важных непрочитанных")
+        do_now.append(f"Почта ×{len(actionable_unread)}")
         from .mail import _person_label_from_mail
 
         mail_bits = []
         for e in actionable_unread[:4]:
             subj = _strip_tags(e.subject).strip(" –—-\t")
-            if subj.endswith("трансферу") or subj.endswith("контракту") or len(subj) < 8:
+            low = subj.lower()
+            if "скаут" in low:
+                from .mail import _analyze_scout_email
+
+                scout_recs = _analyze_scout_email(save, e, roster)
+                if scout_recs:
+                    mail_bits.append(scout_recs[0].title[:90])
+                    continue
+            if (
+                subj.endswith("трансферу")
+                or "трансферу –" in low
+                or "трансферу -" in low
+                or subj.endswith("контракту")
+                or len(subj) < 12
+            ):
                 label = _person_label_from_mail(save, e)
                 if label and label != "?":
-                    subj = f"{subj} – {label}" if subj else label
+                    if "трансферу" in low and label.lower() not in low:
+                        subj = f"Переговоры по трансферу – {label}"
+                    elif "контракту" in low and label.lower() not in low:
+                        subj = f"Переговоры по контракту – {label}"
+                    else:
+                        subj = f"{subj} – {label}" if subj else label
             mail_bits.append(subj[:70] or "?")
+        detail = "; ".join(mail_bits)
+        # If scout — append first line of advice
+        for e in actionable_unread[:2]:
+            if "скаут" in _strip_tags(e.subject).lower():
+                from .mail import _analyze_scout_email
+
+                scout_recs = _analyze_scout_email(save, e, roster)
+                if scout_recs and scout_recs[0].detail:
+                    detail = scout_recs[0].title + " · " + scout_recs[0].detail[:160]
+                break
         recs.append(
             Recommendation(
                 priority="high",
                 category="now",
                 title=f"Сейчас: почта ({len(actionable_unread)})",
-                detail="; ".join(mail_bits),
+                detail=detail + " — вкладка «Почта».",
                 meta={"kind": "action", "area": "mail"},
             )
         )
 
-    # Active offers
+    # Active transfer offers
     if offers:
         skip_ok = False
         for o in offers[:3]:
-            do_now.append(f"Оффер: {o.player_nick} ({o.buyer_team}↔{o.seller_team})")
+            do_now.append(f"Трансфер: {o.player_nick}")
         recs.append(
             Recommendation(
                 priority="high",
                 category="now",
-                title=f"Сейчас: активные переговоры ({len(offers)})",
-                detail="Открой «Трансферы» / почту — закрой или контри.",
+                title=f"Сейчас: трансферы ({len(offers)})",
+                detail="Закройте или контрите в «Трансферы» / почте.",
                 meta={"kind": "action", "area": "transfer"},
             )
         )
 
-    # Staff transfer mails without SlotData offers (empty link names)
-    staff_mails = [
-        e
-        for e in save.get_emails()
-        if "staff:" in (e.subject or "") and "переговор" in _strip_tags(e.subject).lower()
-    ]
-    if staff_mails and not offers:
+    # Active contracts — concrete verb per person
+    active_contracts = [o for o in save.get_contract_offers() if o.is_active]
+    if active_contracts:
         skip_ok = False
-        do_now.append(f"Письма по штату: {len(staff_mails)} — ответить в игре")
+        lines = [_contract_action_line(save, o) for o in active_contracts[:4]]
+        do_now.append("Контракты: " + "; ".join(lines[:2]))
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="now",
+                title=f"Сейчас: контракты ({len(active_contracts)})",
+                detail=" | ".join(lines),
+                meta={"kind": "action", "area": "contract", "lines": lines},
+            )
+        )
 
     # Sell candidates
     sell_bits = []
@@ -145,53 +206,98 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
         v = evaluate_player(save, p)
         if v.verdict in ("SELL", "REPLACE"):
             ask = save.suggest_sell_fee(p)
-            sell_bits.append(f"{p.nick} ({v.verdict}, цель fee ≥{ask:,})")
+            sell_bits.append(f"{p.nick} ({v.verdict}, fee ≥{ask:,})")
     if sell_bits and spend["mode"] in ("freeze", "careful"):
-        do_now.append("Продать слабое звено → освободить кэш")
+        do_now.append("Продать слабых → кэш на покупку")
         recs.append(
             Recommendation(
                 priority="high",
                 category="now",
                 title="Сейчас: продать / заменить",
                 detail="; ".join(sell_bits[:3])
-                + f". Бюджет покупок ~{spend['available']:,} — без продажи апгрейд не потянуть.",
+                + f". Свободно на покупки ~{spend['available']:,}.",
                 meta={"kind": "action", "area": "sell"},
             )
         )
     elif sell_bits:
-        wait.append("Точечная продажа слабых — не срочно, если кэш ок")
+        wait.append("Продажа слабых — не срочно")
 
     # Scout gap
     missing = _missing_tech_roles(starters)
     if missing and spend["mode"] != "freeze":
         if next_event and next_event["days"] <= 5:
-            wait.append(
-                f"Добор {', '.join(missing)} лучше после события "
-                f"или только если не ломает основу"
-            )
+            wait.append(f"Добор {', '.join(missing)} — после события или точечно")
         else:
-            do_now.append(f"Скаут: закрыть {', '.join(missing)}")
+            do_now.append(f"Скаут: {', '.join(missing)}")
             recs.append(
                 Recommendation(
                     priority="medium",
                     category="now",
-                    title=f"Сейчас/скоро: скаут на {', '.join(missing)}",
-                    detail="Смотри вкладку «Скаутинг» — цели с «вместо кого».",
+                    title=f"Скаут: закрыть {', '.join(missing)}",
+                    detail="Один лучший кандидат на слот — вкладка «Скаутинг».",
                     meta={"kind": "action", "area": "scout"},
                 )
             )
 
-    # CFO
+    # CFO / psychologist
+    from .person_eval import format_hire_shortlist, recommend_staff_hire
+
     staff = save.get_staff(team_only=True)
     if not any(s.staff_type & 64 for s in staff):
-        do_now.append("Нанять CFO (CEO = вы, не менять)")
+        picks = recommend_staff_hire(save, 64, min_ovr=70, limit=2)
+        do_now.append("Нанять CFO")
         recs.append(
             Recommendation(
                 priority="medium",
                 category="now",
                 title="Сейчас: нанять CFO",
-                detail="Финансовый директор отсутствует. CEO — это вы.",
+                detail=f"Кого: {format_hire_shortlist(picks, staff_type=64, limit=2)}.",
                 meta={"kind": "action", "area": "staff"},
+            )
+        )
+    if not any(s.staff_type & 8 for s in staff):
+        weak = [p for p in roster if p.morale < 30 or p.status in (3, 4, 5, 6, 7)]
+        if weak:
+            prefer = list({p.country for p in weak if p.country})[:3]
+            picks = recommend_staff_hire(
+                save, 8, min_ovr=65, prefer_countries=prefer, limit=2
+            )
+            do_now.append("Нанять психолога")
+            recs.append(
+                Recommendation(
+                    priority="high",
+                    category="now",
+                    title="Сейчас: психолог (мораль)",
+                    detail=(
+                        f"Проблемные: {', '.join(p.nick for p in weak[:3])}. "
+                        f"Кого: {format_hire_shortlist(picks, staff_type=8, limit=2)}."
+                    ),
+                    meta={"kind": "action", "area": "staff"},
+                )
+            )
+
+    # Media / PR path for Tier B+ sponsors
+    media_n = media_rejection_count()
+    has_pr = any(s.staff_type & 32 for s in staff)
+    if media_n >= 2 or (media_n >= 1 and not has_pr):
+        pr_line = ""
+        if not has_pr:
+            picks = recommend_staff_hire(save, 32, min_ovr=70, limit=2)
+            pr_line = f" Наймите PR: {format_hire_shortlist(picks, staff_type=32, limit=2)}."
+        else:
+            pr_line = " PR есть — крутите медиа-KPI текущих спонсоров и результаты."
+        wait.append("Tier B+ спонсоры — после роста медиа")
+        recs.append(
+            Recommendation(
+                priority="medium",
+                category="now",
+                title=f"Медиа для Tier B+: {media_n} отказ(ов)",
+                detail=(
+                    "Спонсоры режут по охвату/PR."
+                    + pr_line
+                    + " Пока берите C–D; B+ позже."
+                ),
+                meta={"kind": "action", "area": "sponsor_media", "count": media_n},
             )
         )
 
@@ -203,7 +309,7 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
     ]
     if locked:
         wait.append(
-            "Ждать лок: "
+            "Лок: "
             + ", ".join(
                 f"{p.nick} до {p.transfer_unlock.strftime('%d.%m') if p.transfer_unlock else '?'}"
                 for p in locked[:3]
@@ -217,10 +323,7 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 priority="high",
                 category="now",
                 title=f"Можно скип до: {next_event['title']}",
-                detail=(
-                    f"Через {next_event['days']} дн. критичное окно. "
-                    "Срочных дел нет — skip day до регистрации/матча, не трогайте основу."
-                ),
+                detail=f"Через {next_event['days']} дн. Срочных дел нет — skip, основу не трогать.",
                 meta={"kind": "skip", "until": next_event["title"], "days": next_event["days"]},
             )
         )
@@ -233,10 +336,10 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 category="now",
                 title="Можно скипнуть день",
                 detail=(
-                    f"Срочных действий нет. Skip до {until}"
+                    f"Срочного нет. Skip до {until}"
                     + (f" (~{days} дн.)" if days is not None else "")
                     + ". "
-                    + (" / ".join(wait) if wait else "Держите состав стабильным.")
+                    + (" / ".join(wait) if wait else "Состав стабильный.")
                 ),
                 meta={"kind": "skip", "days": days},
             )
@@ -247,8 +350,8 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
                 priority="high",
                 category="now",
                 title="Не скипать — есть дела",
-                detail=" → ".join(do_now[:6])
-                + ("; потом: " + "; ".join(wait[:3]) if wait else ""),
+                detail=" → ".join(do_now[:5])
+                + ("; потом: " + "; ".join(wait[:2]) if wait else ""),
                 meta={"kind": "noskip", "actions": do_now},
             )
         )
@@ -264,7 +367,6 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
             )
         )
 
-    # Market intel one-liner (not a wall of digests)
     moves = recent_moves(5)
     if moves:
         bits = [
@@ -276,9 +378,8 @@ def analyze_now(save: SaveGame) -> list[Recommendation]:
             Recommendation(
                 priority="low",
                 category="now",
-                title=f"Рынок (память): {len(moves)} свежих",
-                detail=" · ".join(bits)
-                + " — полная база в %LocalAppData%\\EMAssistant\\market_intel.json",
+                title=f"Рынок: {len(moves)} свежих",
+                detail=" · ".join(bits),
                 meta={"kind": "market_brief"},
             )
         )

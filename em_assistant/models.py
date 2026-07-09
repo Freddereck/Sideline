@@ -33,6 +33,8 @@ class PlayerProfile:
     transfer_unlock: Optional[datetime] = None
     transfer_locked: bool = False
     age: int = 0
+    uid: str = ""
+    retired: bool = False  # record[43] — нельзя предложить контракт
 
     @property
     def attrs(self) -> dict[int, float]:
@@ -146,6 +148,7 @@ class EmailMessage:
     player_nicks: list[str] = field(default_factory=list)
     offer_uuids: list[str] = field(default_factory=list)
     is_read: bool = True
+    is_outgoing: bool = False  # we sent it (outbox / «От имени OURTEAM»)
 
 
 @dataclass
@@ -182,6 +185,10 @@ class StaffProfile:
     staff_type: int
     salary: int = 0
     skills: dict[int, float] = field(default_factory=dict)
+    contract_start: Optional[datetime] = None
+    contract_end: Optional[datetime] = None
+    transfer_unlock: Optional[datetime] = None
+    transfer_locked: bool = False
 
     @property
     def display_name(self) -> str:
@@ -193,13 +200,15 @@ class StaffProfile:
 class ContractOffer:
     person_key: str  # nick or staff uid
     team: str
-    salary: int
+    salary: int  # our current offer salary
     months: int
     fee: int
     is_active: bool
     email_uuid: str
     negotiation_round: int = 0
     expires: Optional[datetime] = None
+    counter_salary: int = 0  # their ask (entry[18] / body «встречная цифра»)
+    we_initiated: bool = True  # club sent first offer (typical hire)
 
 
 @dataclass
@@ -266,6 +275,17 @@ class SponsorDeal:
     raw_req: list = field(default_factory=list)
 
 
+# In-game sponsor tiers map to prestige 0..4 (D→S).
+SPONSOR_TIER_BY_PRESTIGE = {0: "D", 1: "C", 2: "B", 3: "A", 4: "S"}
+SPONSOR_TIER_HINT = {
+    "D": "стартовый / лёгкий вход",
+    "C": "норма для новичка",
+    "B": "средний клуб",
+    "A": "сильный состав / PR",
+    "S": "топ — берите только если шанс ≥40%",
+}
+
+
 @dataclass
 class SponsorProfile:
     sid: str
@@ -273,13 +293,30 @@ class SponsorProfile:
     description: str = ""
     brand: str = ""
     country: str = ""
-    prestige: int = 0  # field[5], 0..4
+    prestige: int = 0  # field[5], 0..4 → tier D/C/B/A/S
     sponsor_type: int = 0
     type_name: str = ""
     tier_flag: int = 0
     teams: list[str] = field(default_factory=list)
     deals: list[SponsorDeal] = field(default_factory=list)
     is_ours: bool = False
+    available_from: Optional[datetime] = None  # item[8] — red lock until this date
+
+    @property
+    def tier(self) -> str:
+        """UI tier letter: D < C < B < A < S (from prestige)."""
+        return SPONSOR_TIER_BY_PRESTIGE.get(int(self.prestige), "?")
+
+    @property
+    def tier_hint(self) -> str:
+        return SPONSOR_TIER_HINT.get(self.tier, "")
+
+    def is_available(self, now: Optional[datetime] = None) -> bool:
+        if self.available_from is None:
+            return True
+        if now is None:
+            return True
+        return self.available_from <= now
 
     @property
     def active_cash(self) -> int:

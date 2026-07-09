@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import re
 
-from ..memory import ingest_market_from_save, recent_moves
+from ..memory import (
+    ingest_market_from_save,
+    ingest_sponsor_rejections_from_save,
+    recent_moves,
+)
 from ..models import Recommendation
 from ..save_loader import SaveGame, role_name
-from ..staff_types import staff_impact_summary
+from ..staff_types import staff_impact_summary, staff_role_name
 from .negotiate import format_counter_advice, suggest_counter
 from .player_eval import explain_player_score, pick_weakest_roster_player, score_player
 from .tournament import build_tournament_prep
@@ -37,20 +41,64 @@ def _extract_buyer_from_body(body: str) -> str | None:
 
 def _person_label_from_mail(save: SaveGame, email) -> str:
     """Resolve empty <link> display names from staff:/player: tags."""
-    raw = email.subject or ""
-    staff_uid = _extract_staff_uid(raw + " " + (email.body or ""))
+    raw = (email.subject or "") + "\n" + (email.body or "")
+    staff_uid = _extract_staff_uid(raw)
     if staff_uid:
         st = save.get_staff_by_uid(staff_uid)
         if st:
             return st.display_name
     m = re.search(r'player:([^"<>]+)', raw, re.I)
     if m:
-        return m.group(1).strip()
-    stripped = _strip_tags(raw)
+        nick = m.group(1).strip()
+        # Prefer full roster nick (UI often shows truncated «pr» for pr_silva)
+        p = save.get_player_by_nick(nick)
+        if p:
+            return p.nick
+        # Prefix match on roster / known offers
+        for cand in save.get_roster():
+            if cand.nick.lower().startswith(nick.lower()) and len(nick) >= 2:
+                return cand.nick
+        return nick
+    stripped = _strip_tags(email.subject or "")
     m2 = re.search(r"трансферу\s*[–\-—]\s*(.+)$", stripped, re.I)
     if m2 and m2.group(1).strip():
         return m2.group(1).strip()
     return "?"
+
+
+def _extract_player_nick_from_mail(save: SaveGame, email) -> str | None:
+    """Full player nick from player: link, offer uuid, or body «трансфера X»."""
+    raw = (email.subject or "") + "\n" + (email.body or "")
+    m = re.search(r'player:([^"<>]+)', raw, re.I)
+    if m:
+        nick = m.group(1).strip()
+        p = save.get_player_by_nick(nick)
+        if p:
+            return p.nick
+        for cand in save.get_roster():
+            if cand.nick.lower().startswith(nick.lower()) and len(nick) >= 2:
+                return cand.nick
+        # Global lookup by prefix among free agents / all players is expensive;
+        # try offer uuid first.
+        if len(nick) >= 3:
+            hit = save.get_player_by_nick(nick)
+            if hit:
+                return hit.nick
+        return nick
+    for uid in email.offer_uuids:
+        for o in save.get_transfer_offers():
+            if o.email_uuid == uid and o.player_nick:
+                return o.player_nick
+    body = _strip_tags(email.body or "")
+    m = re.search(
+        r"трансфера\s+([A-Za-z0-9_\-\.]+)\s+в\s+нашу",
+        body,
+        re.I,
+    )
+    if m:
+        return m.group(1).strip()
+    label = _person_label_from_mail(save, email)
+    return label if label and label != "?" else None
 
 
 def _body_deal_ready(body: str) -> bool:
@@ -85,10 +133,16 @@ def analyze_mail(save: SaveGame) -> list[Recommendation]:
             offers[o.email_uuid] = o
     contracts = {o.email_uuid: o for o in save.get_contract_offers() if o.email_uuid}
     seen_transfer_keys: set[str] = set()
+    seen_contract_keys: set[str] = set()
+    seen_sponsor_media = False
 
     # Persist market intel from digests / SlotData[5] before per-mail analysis
     try:
         ingest_market_from_save(save)
+    except Exception:
+        pass
+    try:
+        ingest_sponsor_rejections_from_save(save)
     except Exception:
         pass
 
@@ -96,15 +150,14 @@ def analyze_mail(save: SaveGame) -> list[Recommendation]:
         subj = _strip_tags(email.subject).lower()
         body = _strip_tags(email.body).lower()
         if "отчёт скаута" in subj or "отчет скаута" in subj:
+            # Only newest scout report
+            if any(r.meta and r.meta.get("kind") == "scout_summary" for r in recs):
+                continue
             recs.extend(_analyze_scout_email(save, email, roster))
         elif "переговоры по трансферу" in subj:
             staff_uid = _extract_staff_uid(email.subject + " " + email.body)
-            player_match = re.search(r'player:([^"<>]+)', email.subject, re.I)
-            tkey = staff_uid or (player_match.group(1) if player_match else None)
-            if not tkey:
-                # fallback: stripped subject nick
-                m = re.search(r"трансферу\s*[–\-—]\s*(\S+)", _strip_tags(email.subject), re.I)
-                tkey = m.group(1) if m else _strip_tags(email.subject)[:40]
+            player_nick = _extract_player_nick_from_mail(save, email)
+            tkey = staff_uid or player_nick or _strip_tags(email.subject)[:40]
             if tkey in seen_transfer_keys:
                 continue
             seen_transfer_keys.add(tkey)
@@ -115,14 +168,47 @@ def analyze_mail(save: SaveGame) -> list[Recommendation]:
                         save, email, offers, offers_by_person, staff_uid
                     )
                 )
-            elif email.attach_type == 4:
-                recs.extend(_analyze_our_buy_email(save, email, offers, roster))
-            elif email.attach_type == 0:
-                recs.extend(_analyze_sale_of_our_player_email(save, email, offers, roster))
             else:
-                recs.extend(_analyze_transfer_by_tags(save, email, offers, roster))
+                # Direction from offer / body — NEVER trust attach_type alone
+                # (attach 4 is used for both buy and sell threads).
+                recs.extend(
+                    _analyze_transfer_thread(save, email, offers, roster, player_nick)
+                )
         elif "переговоры по контракту" in subj:
+            # One rec per person — prefer newest (emails already newest-first)
+            ckey = None
+            for uid in email.offer_uuids:
+                if uid in contracts:
+                    ckey = contracts[uid].person_key
+                    break
+            if not ckey:
+                m = re.search(r"контракту\s*[–\-—]\s*(.+)$", _strip_tags(email.subject), re.I)
+                ckey = m.group(1).strip() if m else _strip_tags(email.subject)[:40]
+            if ckey in seen_contract_keys:
+                continue
+            # Skip closed/inactive contract threads (already answered)
+            offer = None
+            for uid in email.offer_uuids:
+                if uid in contracts:
+                    offer = contracts[uid]
+                    break
+            if offer and not offer.is_active:
+                active_same = any(
+                    o.is_active and o.person_key == offer.person_key
+                    for o in contracts.values()
+                )
+                if not active_same and email.is_read:
+                    continue
+            seen_contract_keys.add(ckey)
             recs.extend(_analyze_contract_email(save, email, contracts))
+        elif "спонсорск" in subj or "sponsorship" in subj:
+            sponsor_recs = _analyze_sponsor_email(save, email)
+            for sr in sponsor_recs:
+                if sr.meta and sr.meta.get("kind") == "media_reject":
+                    if seen_sponsor_media:
+                        continue
+                    seen_sponsor_media = True
+                recs.append(sr)
         elif _is_transfer_news(subj, body) or email.attach_type == 5:
             if email.attach_type == 5 or "сегодняшние трансфер" in subj:
                 # Persist to market_intel only — do not spam mail/chat UI
@@ -420,56 +506,548 @@ def _analyze_transfer_news(save: SaveGame, email, roster: list) -> list[Recommen
     ]
 
 
-def _analyze_contract_email(save: SaveGame, email, contracts: dict) -> list[Recommendation]:
-    recs: list[Recommendation] = []
-    name_match = re.search(r"контракту\s*[–\-—]\s*(.+)$", _strip_tags(email.subject), re.I)
-    person_name = name_match.group(1).strip() if name_match else "?"
+def _extract_counter_salary(body: str, offer=None) -> int:
+    """Parse «моя встречная цифра — $27,500» or use offer.counter_salary."""
+    if offer and getattr(offer, "counter_salary", 0):
+        return int(offer.counter_salary)
+    clean = _strip_tags(body or "")
+    m = re.search(
+        r"встречн\w*\s+(?:цифр\w*|сумм\w*|предложен\w*)\s*[—\-–:]?\s*\$?\s*([\d\s,\.]+)",
+        clean,
+        re.I,
+    )
+    if not m:
+        m = re.search(r"\$\s*([\d\s,\.]{3,})", clean)
+    if not m:
+        return 0
+    raw = m.group(1).replace(" ", "").replace(",", "")
+    try:
+        return int(float(raw))
+    except ValueError:
+        return 0
 
+
+def _resolve_contract_offer(save: SaveGame, email, contracts: dict):
+    """Find best matching contract offer for a mail thread (UUID often drifts)."""
     offer = None
     for uid in email.offer_uuids:
         if uid in contracts:
             offer = contracts[uid]
             break
 
+    person_key = offer.person_key if offer else None
+    if not person_key:
+        m = re.search(r"контракту\s*[–\-—]\s*(.+)$", _strip_tags(email.subject), re.I)
+        label = m.group(1).strip() if m else ""
+        player = save.get_player_by_nick(label) if label else None
+        staff = save.get_staff_by_name(label) if label else None
+        if player:
+            person_key = player.uid or player.nick
+        elif staff:
+            person_key = staff.uid
+
+    if person_key:
+        same = [
+            o
+            for o in save.get_contract_offers()
+            if o.person_key == person_key
+            or (offer and o.person_key == offer.person_key)
+        ]
+        if same:
+            # Prefer active, then highest negotiation round / salary
+            same.sort(
+                key=lambda o: (
+                    o.is_active,
+                    o.negotiation_round,
+                    max(o.salary, o.counter_salary, o.fee),
+                ),
+                reverse=True,
+            )
+            offer = same[0]
+    elif offer and not offer.is_active:
+        for o in contracts.values():
+            if o.person_key == offer.person_key and o.is_active:
+                offer = o
+                break
+    return offer
+
+
+def _contract_accepted(body: str) -> bool:
+    low = (body or "").lower()
+    return any(
+        k in low
+        for k in (
+            "принимаю его без",
+            "принимаю без",
+            "я принимаю",
+            "принимаю предложение",
+            "согласен с условиями",
+            "без каких-либо оговорок",
+            "i accept",
+        )
+    )
+
+
+def _analyze_sponsor_email(save: SaveGame, email) -> list[Recommendation]:
+    from ..memory import media_rejection_count
+    from .person_eval import format_hire_shortlist, recommend_staff_hire
+
+    body = _strip_tags(email.body)
+    low = body.lower()
+    # Our outgoing pitch — ignore
+    if "будем рады обсудить" in low or "рады обсудить потенциальное" in low:
+        return []
+
+    sponsor = ""
+    m = re.search(
+        r"(?:С уважением|Искренне)\s*,?\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9 \-]{1,40})",
+        body,
+        re.I,
+    )
+    if m:
+        sponsor = m.group(1).strip()
+
+    if "медийн" in low or "охватом" in low:
+        n = media_rejection_count()
+        staff = save.get_staff(team_only=True)
+        has_pr = any(s.staff_type & 32 for s in staff)
+        pr_bit = ""
+        if not has_pr:
+            picks = recommend_staff_hire(save, 32, min_ovr=70, limit=2)
+            pr_bit = (
+                f"Нет PR — наймите: "
+                f"{format_hire_shortlist(picks, staff_type=32, limit=2)}."
+            )
+        else:
+            pr_bit = "PR есть — качайте медиа-KPI и результаты."
+        from ..memory import recent_sponsor_rejections
+
+        names = ", ".join(
+            r.get("sponsor") or "?"
+            for r in recent_sponsor_rejections(8)
+            if r.get("reason_code") == "media"
+        )[:90]
+        return [
+            Recommendation(
+                priority="high",
+                category="sponsor",
+                title=f"Медиа-блокер Tier B+ ({n} отказ)",
+                detail=(
+                    f"Свежий отказ: {sponsor or 'спонсор'}"
+                    + (f". Ещё: {names}." if names else ".")
+                    + f" {pr_bit} Пока берите C–D."
+                ),
+                meta={
+                    "kind": "media_reject",
+                    "sponsor": sponsor,
+                    "count": n,
+                },
+            )
+        ]
+
+    if "уже есть активный контракт" in low or (
+        "категори" in low and ("только" in low or "сотрудничать" in low)
+    ):
+        return [
+            Recommendation(
+                priority="medium",
+                category="sponsor",
+                title=f"Отказ: категория занята ({sponsor or 'спонсор'})",
+                detail=(
+                    "У вас уже спонсор в этой категории. "
+                    "Либо расторгните/замените текущего, либо целитесь в другую категорию."
+                ),
+                meta={"kind": "category_taken", "sponsor": sponsor},
+            )
+        ]
+
+    if "спасибо за вашу заявку" in low and (
+        "однако" in low or "хотя" in low or "не можем" in low
+    ):
+        return [
+            Recommendation(
+                priority="low",
+                category="sponsor",
+                title=f"Отказ спонсора: {sponsor or '?'}",
+                detail="Заявку отклонили. Смотрите вкладку «Спонсоры» — реалистичные тиры под силу клуба.",
+                meta={"kind": "rejected", "sponsor": sponsor},
+            )
+        ]
+    return []
+
+
+def _contract_walked_away(body: str) -> bool:
+    low = (body or "").lower()
+    return any(
+        k in low
+        for k in (
+            "заканчиваю переговоры",
+            "позиции по контракту слишком далеки",
+            "слишком далеки",
+            "после трёх раундов",
+            "после трех раундов",
+            "прекращаю переговоры",
+            "сделка сорвана",
+            "отзываю предложение",
+        )
+    )
+
+
+def _hire_replace_advice(
+    save: SaveGame,
+    player,
+    roster: list,
+    score: float,
+) -> str:
+    """Who to replace when hiring — never 'replace the only starter' nonsense."""
+    starters = [p for p in roster if p.is_starter]
+    if player.team == save.team_tag:
+        # Renewal of our player — no replace
+        return " Продление своего игрока — никого не меняем."
+
+    # Prefer SELL/REPLACE targets, else weakest starter, else bench expand
+    from .person_eval import evaluate_player
+
+    sellable = []
+    for p in starters:
+        v = evaluate_player(save, p)
+        if v.verdict in ("SELL", "REPLACE", "BENCH"):
+            sellable.append((score_player(p, roster)[0], p, v))
+    sellable.sort(key=lambda x: x[0])
+
+    if sellable:
+        w_score, weak, v = sellable[0]
+        if score > w_score + 3:
+            return (
+                f" Если брать — менять {weak.nick} "
+                f"({weak.role_label}, {v.verdict}, {w_score:.0f} → {score:.0f})."
+            )
+        return f" Не лучше кандидата на выход {weak.nick} ({w_score:.0f}) — сомнительно."
+
+    if len(starters) < 5:
+        return " Слот в основе свободен — можно брать без замены."
+
+    bench = [p for p in roster if p.is_bench or not p.is_starter]
+    if len(roster) < 7:
+        return " В запас/ротацию — основу не ломать."
+
+    weak = pick_weakest_roster_player(roster, starters_only=True)
+    if weak and len(starters) >= 5:
+        w_score = score_player(weak, roster)[0]
+        if score > w_score + 8:
+            return (
+                f" Основа укомплектована; апгрейд только вместо {weak.nick} "
+                f"({w_score:.0f} → {score:.0f}) или в глубокий запас."
+            )
+    return " Основа укомплектована — берите только как апгрейд/запас, не «вместо единственного»."
+
+
+def _analyze_contract_email(save: SaveGame, email, contracts: dict) -> list[Recommendation]:
+    from .person_eval import (
+        evaluate_staff_member,
+        format_hire_shortlist,
+        recommend_staff_hire,
+    )
+
+    recs: list[Recommendation] = []
+    name_match = re.search(r"контракту\s*[–\-—]\s*(.+)$", _strip_tags(email.subject), re.I)
+    person_name = name_match.group(1).strip() if name_match else "?"
+
+    offer = _resolve_contract_offer(save, email, contracts)
+
     staff = save.get_staff_by_name(person_name)
     if staff is None and offer:
         staff = save.get_staff_by_uid(offer.person_key)
 
-    body = _strip_tags(email.body).lower()
+    body_raw = _strip_tags(email.body)
+    body = body_raw.lower()
     agreed = "согласи" in body or "подтвердить" in body
+    accepted = _contract_accepted(body_raw)
+    outgoing = bool(getattr(email, "is_outgoing", False)) or (
+        "от имени" in body and "рады направить" in body
+    )
+    our_salary = offer.salary if offer else 0
+    months = offer.months if offer else 0
+    counter = _extract_counter_salary(body_raw, offer)
+    if offer and not counter and offer.counter_salary:
+        counter = int(offer.counter_salary)
+    # Round-2+ often stores their ask as salary itself
+    if offer and offer.negotiation_round >= 2 and offer.salary and not counter:
+        # keep salary as ask
+        pass
+    snap = save.get_budget_snapshot()
+    fot = snap.monthly_salaries or 1
 
     if staff:
-        keep = staff.overall >= 55
-        impact = staff_impact_summary(staff.staff_type, staff.overall, staff.skills)
-        salary = offer.salary if offer else 0
-        months = offer.months if offer else 0
+        role = staff_role_name(staff.staff_type) if staff.staff_type else "Штат"
+        # Hiring free agent (outgoing) vs renewing our staff
+        we_hire = outgoing or not staff.team or staff.team != save.team_tag
+        if we_hire:
+            good = staff.overall >= 70
+            action = "ЖДАТЬ ОТВЕТА" if outgoing and not counter and not agreed else (
+                "ДОЖАТЬ / ПРИНЯТЬ" if good else "ОТОЗВАТЬ / НЕ БРАТЬ"
+            )
+            if outgoing and not counter:
+                detail = (
+                    f"Исходящий оффер ({role}): {our_salary:,} / {months} мес. "
+                    f"OVR {staff.overall:.0f}. Это МЫ подали заявку — ждите ответа, не «продлевать»."
+                )
+                if good:
+                    detail += " Кандидат сильный — оффер нормальный, можно чуть поднять ЗП если откажет."
+                else:
+                    detail += " Слабоват — лучше искать другого."
+            else:
+                ask = counter or our_salary
+                detail = (
+                    f"{'Их встречка' if counter else 'Оффер'} {ask:,} / {months} мес, OVR {staff.overall:.0f}. "
+                    f"{'Брать.' if good else 'Не брать — рынок глубже.'}"
+                )
+            recs.append(
+                Recommendation(
+                    priority="high" if good else "medium",
+                    category="mail",
+                    title=f"{action}: {staff.display_name} ({role})",
+                    detail=detail,
+                    meta={
+                        "person": staff.display_name,
+                        "outgoing": outgoing,
+                        "hire": True,
+                        "overall": staff.overall,
+                        "salary": our_salary,
+                        "counter": counter,
+                    },
+                )
+            )
+            return recs
+
+        verdict = evaluate_staff_member(save, staff)
+        keep = verdict.verdict in ("KEEP", "RENEGOTIATE") and staff.overall >= 55
+        if keep:
+            action = "ПРИНЯТЬ / ПРОДЛИТЬ"
+            alt = ""
+        else:
+            action = "ОТКАЗАТЬ"
+            picks = recommend_staff_hire(
+                save,
+                staff.staff_type,
+                min_ovr=max(60.0, staff.overall + 15),
+                max_salary=max(our_salary * 2, 8000) if our_salary else None,
+                limit=3,
+            )
+            alt = f" Вместо него: {format_hire_shortlist(picks, staff_type=staff.staff_type)}."
         recs.append(
             Recommendation(
                 priority="high",
                 category="mail",
-                title=f"Контракт штата: {staff.display_name}",
+                title=f"{action}: {staff.display_name} ({role})",
                 detail=(
-                    f"{'ПРОДЛЕВАТЬ' if keep else 'МОЖНО ОТКАЗАТЬ'}. {impact}. "
-                    f"Оффер {salary:,} / {months} мес. "
-                    f"{'Сотрудник уже согласен.' if agreed else 'Идут переговоры.'}"
-                ),
-                meta={"person": staff.display_name, "keep": keep, "overall": staff.overall},
+                    f"OVR {staff.overall:.0f}, оффер {our_salary:,} / {months} мес. "
+                    f"{verdict.summary}{alt} "
+                    f"{'Уже согласен в письме.' if agreed else ''}"
+                ).strip(),
+                meta={
+                    "person": staff.display_name,
+                    "keep": keep,
+                    "outgoing": outgoing,
+                    "overall": staff.overall,
+                    "action": action,
+                },
             )
         )
         return recs
 
     player = save.get_player_by_nick(person_name)
+    if not player and offer:
+        player = save.get_player_by_nick(offer.person_key) or save.get_player_by_uid(
+            offer.person_key
+        )
+    if not player:
+        m_uid = re.search(r'player:([0-9a-fA-F\-]{36})', email.subject or "", re.I)
+        if m_uid:
+            player = save.get_player_by_uid(m_uid.group(1))
     if player:
+        if player.retired:
+            recs.append(
+                Recommendation(
+                    priority="high",
+                    category="mail",
+                    title=f"НЕЛЬЗЯ: {player.nick} завершил карьеру",
+                    detail=(
+                        "Игра не даст предложить контракт. "
+                        "Ищите другого на ту же роль во вкладке «Скаутинг»."
+                    ),
+                    meta={"nick": player.nick, "retired": True, "action": "SKIP"},
+                )
+            )
+            return recs
+
+        roster = save.get_roster()
+        ask = counter or our_salary
+        we_hire = outgoing or not player.team or player.team != save.team_tag
+        scored = score_player(player, roster)
+        score = scored[0] if isinstance(scored, tuple) else float(scored)
+        replace_bit = _hire_replace_advice(save, player, roster, score) if we_hire else (
+            " Продление своего игрока — никого не меняем."
+        )
+
+        # Walked away after N rounds — accept button gone
+        if _contract_walked_away(body_raw):
+            their = counter or ask or our_salary
+            mid = int((our_salary + their) / 2) if our_salary and their else int(their * 0.85) if their else 0
+            recs.append(
+                Recommendation(
+                    priority="high",
+                    category="mail",
+                    title=f"СОРВАНО: {player.nick} ушёл из переговоров",
+                    detail=(
+                        f"После нескольких раундов позиции слишком далеки — кнопки «принять» уже нет. "
+                        f"Их планка была ~{their:,}. "
+                        + (
+                            f"Новый оффер с нуля: ЗП ≥{their:,} / ≥18–24 мес "
+                            f"(или середина ~{mid:,} если готовы торговаться). "
+                            if their
+                            else "Откройте новый оффер с более высокой ЗП и длинным сроком. "
+                        )
+                        + "Либо ищите другого на роль."
+                        + replace_bit
+                    ).strip(),
+                    meta={
+                        "nick": player.nick,
+                        "action": "WALK",
+                        "ask": their,
+                        "score": round(score, 1),
+                    },
+                )
+            )
+            return recs
+
+        # Accepted — no more accept/counter UI needed
+        if accepted or (
+            (not offer or not offer.is_active) and "принимаю" in body
+        ):
+            terms = (
+                f"{our_salary:,} / {months} мес"
+                if our_salary and months
+                else "условия из последнего оффера"
+            )
+            on_roster = any(p.nick == player.nick for p in roster)
+            if on_roster:
+                detail = f"Уже в составе. Контракт закрыт ({terms})."
+                title = f"ГОТОВО: {player.nick} в команде"
+            else:
+                detail = (
+                    f"Игрок принял оффер ({terms}). Оценка {score:.0f}. "
+                    f"Ждите появления в составе / подтверждения в игре."
+                    f"{replace_bit}"
+                )
+                title = f"ПРИНЯТО: {player.nick} — ждать в составе"
+            recs.append(
+                Recommendation(
+                    priority="medium",
+                    category="mail",
+                    title=title,
+                    detail=detail.strip(),
+                    meta={
+                        "nick": player.nick,
+                        "action": "DONE",
+                        "salary": our_salary,
+                        "months": months,
+                        "score": round(score, 1),
+                    },
+                )
+            )
+            return recs
+
+        # Affordability
+        new_fot = fot - (player.salary if player.team == save.team_tag else 0) + ask
+        runway = snap.cash / max(new_fot, 1)
+        share = ask / max(fot, 1)
+        if ask <= 0 and months <= 0:
+            money = "Условия в сейве не прочитались — смотрите цифры в письме/окне контракта."
+            verdict = "СВЕРИТЬ В ИГРЕ"
+            action_line = "Откройте переговоры в игре и сверьте ЗП/срок."
+        elif ask >= fot * 0.9:
+            money = f"НЕ ПОТЯНЕМ: ЗП {ask:,} ≈ весь текущий ФОТ ({fot:,})."
+            verdict = "ОТКАЗАТЬ"
+            action_line = "Откажитесь или контрите сильно вниз."
+        elif ask >= fot * 0.5:
+            mid = int((our_salary + ask) / 2) if our_salary else int(ask * 0.7)
+            money = (
+                f"Тяжело: ЗП {ask:,} = {share:.0%} ФОТ. Runway ~{runway:.1f} мес."
+            )
+            verdict = "КОНТР"
+            action_line = f"Контр ~{mid:,} / ≥18 мес (если жалуется на срок)."
+        elif runway < 4:
+            mid = int((our_salary + ask) / 2) if our_salary else int(ask * 0.85)
+            money = f"Касса тонкая (runway ~{runway:.1f} мес при ЗП {ask:,})."
+            verdict = "КОНТР / ЖДАТЬ"
+            action_line = f"Контр ~{mid:,} или подождите продажи."
+        else:
+            money = f"Потянем: ЗП {ask:,} ({share:.0%} ФОТ), runway ~{runway:.1f} мес."
+            verdict = "ПРИНЯТЬ" if we_hire else "ПРОДЛИТЬ"
+            action_line = "Можно принимать в игре."
+
+        if outgoing and not counter and offer and offer.is_active:
+            title = f"ЖДАТЬ ОТВЕТА: {player.nick}"
+            detail = (
+                f"Мы предложили {our_salary:,} / {months} мес. Оценка {score:.0f}. "
+                f"Не жать кнопку «принять» — ждите их ответ.{replace_bit}"
+            )
+        elif counter and (not offer or offer.is_active):
+            mid = int((our_salary + counter) / 2) if our_salary else int(counter * 0.7)
+            title = f"{verdict}: {player.nick}"
+            detail = (
+                f"ДЕЙСТВИЕ: {action_line} "
+                f"Наш оффер {our_salary:,} → их встречка {counter:,} / {months} мес. "
+                f"{money} Цель контр ~{mid:,}.{replace_bit}"
+            )
+        elif offer and offer.is_active:
+            title = f"{verdict}: {player.nick}"
+            detail = (
+                f"ДЕЙСТВИЕ: {action_line} "
+                f"Оффер {our_salary:,} / {months} мес. Оценка {score:.0f}. "
+                f"{money}{replace_bit}"
+            )
+        else:
+            title = f"Архив: {player.nick}"
+            detail = (
+                f"Переговоры неактивны. Последние условия {our_salary:,} / {months} мес. "
+                f"Оценка {score:.0f}.{replace_bit}"
+            )
+
         recs.append(
             Recommendation(
-                priority="high",
+                priority="high" if (offer and offer.is_active) else "low",
                 category="mail",
-                title=f"Контракт игрока: {player.nick}",
+                title=title,
+                detail=detail.strip(),
+                meta={
+                    "nick": player.nick,
+                    "outgoing": outgoing,
+                    "our_salary": our_salary,
+                    "counter": counter,
+                    "ask": ask,
+                    "months": months,
+                    "score": round(score, 1),
+                    "action": verdict,
+                    "active": bool(offer and offer.is_active),
+                },
+            )
+        )
+        return recs
+
+    # Unknown person — still label outgoing correctly
+    if outgoing:
+        recs.append(
+            Recommendation(
+                priority="medium",
+                category="mail",
+                title=f"Исходящий оффер: {person_name}",
                 detail=(
-                    f"{explain_player_score(player, save.get_roster())}. "
-                    f"Зарплата оффера {(offer.salary if offer else 0):,}. "
-                    f"{'Игрок согласен.' if agreed else 'Нужно решение.'}"
-                ),
+                    f"Мы предложили {our_salary:,} / {months} мес. Ждём ответа. "
+                    f"{'Их встречка ' + f'{counter:,}.' if counter else ''}"
+                ).strip(),
+                meta={"outgoing": True, "person": person_name, "counter": counter},
             )
         )
         return recs
@@ -564,20 +1142,41 @@ def _analyze_tournament_mail(save: SaveGame, email) -> list[Recommendation]:
 
 
 def _analyze_scout_email(save: SaveGame, email, roster: list) -> list[Recommendation]:
+    from .player_eval import language_bonus
+
     recs: list[Recommendation] = []
     if not email.player_nicks:
         return recs
 
-    weakest = pick_weakest_roster_player(roster, starters_only=True)
-    target_role = weakest.role if weakest else None
+    starters = [p for p in roster if p.is_starter] or roster
+    replace_queue = []
+    from .person_eval import evaluate_player
+
+    for p in starters:
+        v = evaluate_player(save, p)
+        if v.verdict in ("SELL", "REPLACE", "BENCH"):
+            replace_queue.append((score_player(p, roster)[0], p, v))
+    replace_queue.sort(key=lambda x: x[0])
+    weakest = replace_queue[0][1] if replace_queue else pick_weakest_roster_player(
+        roster, starters_only=True
+    )
+    bench_n = sum(1 for p in roster if p.is_bench or not p.is_starter)
+    can_expand = len(starters) < 5 or bench_n < 2
+
     scored = []
     for nick in email.player_nicks:
         player = save.get_player_by_nick(nick)
-        if not player:
+        if not player or player.retired:
             continue
+        target_role = weakest.role if weakest else player.role
         total, _ = score_player(player, roster, target_role=target_role)
-        chance = save.estimate_transfer_accept_chance(player)
-        scored.append((total, chance, player))
+        fair = 0 if player.transfer_locked else (save.suggest_buy_fee(player) or 0)
+        sal = max(player.salary, int(player.skill * 40))
+        chance = save.estimate_transfer_accept_chance(
+            player, offer_fee=fair or None, offer_salary=sal
+        )
+        chem = language_bonus(player, roster)[1]
+        scored.append((total, chance, fair, sal, chem, player))
 
     if not scored:
         return [
@@ -590,35 +1189,65 @@ def _analyze_scout_email(save: SaveGame, email, roster: list) -> list[Recommenda
         ]
 
     scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[:5]
+    best_total, best_chance, best_fair, best_sal, best_chem, best = top[0]
+    weak_score = score_player(weakest, roster)[0] if weakest else 0
+
+    if weakest and best_total > weak_score + 3:
+        plan = (
+            f"Лучший: {best.nick} ({best.role_label}) → вместо {weakest.nick} "
+            f"(+{best_total - weak_score:.0f}). "
+            f"Оффер: fee ~{best_fair:,}, ЗП ~{best_sal:,}, шанс ~{best_chance}%. "
+            f"{best_chem}."
+        )
+    elif can_expand:
+        plan = (
+            f"Лучший: {best.nick} ({best.role_label}) — в запас/ротацию "
+            f"(основа укомплектована). Fee ~{best_fair:,}, ЗП ~{best_sal:,}."
+        )
+    else:
+        plan = (
+            f"Сильных апгрейдов мало. Топ {best.nick} оценка {best_total:.0f} "
+            f"vs слабый {weakest.nick if weakest else '—'} {weak_score:.0f}."
+        )
+
     recs.append(
         Recommendation(
             priority="high",
             category="scout",
-            title="Отчёт скаута: кого брать",
-            detail=(
-                f"Найдено игроков: {len(scored)}. Учитываются skill, роль, язык, "
-                f"статус, лок трансфера и шанс сделки."
-            ),
+            title=f"Отчёт скаута: {len(scored)} кандидатов → берите {best.nick}",
+            detail=plan,
+            meta={"kind": "scout_summary", "best": best.nick, "count": len(scored)},
         )
     )
-    for total, chance, player in scored[:3]:
-        replace = weakest.nick if weakest else "?"
+    for total, chance, fair, sal, chem, player in top[:3]:
         lock = ""
         if player.transfer_locked and player.transfer_unlock:
-            lock = f" ЛОК до {player.transfer_unlock.strftime('%d.%m.%Y')} — переговоры недоступны."
+            lock = f" ЛОК до {player.transfer_unlock.strftime('%d.%m')}."
             chance = 0
-        fair = save.suggest_buy_fee(player) if not player.transfer_locked else 0
+        if weakest and total > weak_score + 3:
+            slot = f"вместо {weakest.nick}"
+        elif can_expand:
+            slot = "в запас"
+        else:
+            slot = "только если продадите слабого"
         recs.append(
             Recommendation(
-                priority="high" if total > (score_player(weakest, roster)[0] if weakest else 0) and not player.transfer_locked else "medium",
+                priority="high" if total > weak_score + 3 and not player.transfer_locked else "medium",
                 category="scout",
-                title=f"{'Ждать' if player.transfer_locked else 'Рассмотреть'}: {player.nick} (~{chance}%)",
+                title=f"{player.nick} → {slot} · ~{chance}%",
                 detail=(
-                    f"{explain_player_score(player, roster, target_role=target_role)}. "
-                    f"Шанс ~{chance}%. Зарплата {player.salary:,}, цель по цене ~{fair:,}. "
-                    f"Может заменить {replace}.{lock}"
+                    f"{explain_player_score(player, roster, target_role=weakest.role if weakest else None, short=True)}. "
+                    f"Предложить fee ~{fair:,}, ЗП ~{sal:,}. {chem}.{lock}"
                 ),
-                meta={"nick": player.nick, "chance": chance, "score": round(total, 1), "locked": player.transfer_locked},
+                meta={
+                    "nick": player.nick,
+                    "chance": chance,
+                    "score": round(total, 1),
+                    "fair_fee": fair,
+                    "salary": sal,
+                    "replaces": weakest.nick if weakest and total > weak_score + 3 else None,
+                },
             )
         )
     return recs
@@ -628,37 +1257,116 @@ def _resolve_offer(email, offers: dict, player_nick: str):
     for uid in email.offer_uuids:
         if uid in offers:
             return offers[uid]
-    player_offers = [o for o in offers.values() if o.player_nick == player_nick]
-    if player_offers:
-        return max(player_offers, key=lambda o: (o.is_active, o.negotiation_round, o.offer_value))
+    if player_nick and player_nick != "?":
+        player_offers = [
+            o
+            for o in offers.values()
+            if o.player_nick == player_nick
+            or (
+                len(player_nick) >= 2
+                and o.player_nick.lower().startswith(player_nick.lower())
+            )
+        ]
+        if player_offers:
+            return max(
+                player_offers,
+                key=lambda o: (o.is_active, o.negotiation_round, o.offer_value, o.fee),
+            )
     return None
 
 
-def _analyze_transfer_by_tags(save: SaveGame, email, offers: dict, roster: list) -> list[Recommendation]:
-    player_match = re.search(r'player:([^"<>]+)', email.subject, re.I)
-    nick = player_match.group(1) if player_match else "?"
+def _analyze_transfer_thread(
+    save: SaveGame,
+    email,
+    offers: dict,
+    roster: list,
+    player_nick: str | None,
+) -> list[Recommendation]:
+    """Route buy vs sell using offer sides / body — not attach_type."""
+    nick = player_nick or _extract_player_nick_from_mail(save, email) or "?"
     offer = _resolve_offer(email, offers, nick)
-    if not offer:
-        return []
-    if offer.buyer_team == save.team_tag:
-        return _analyze_our_buy_email(save, email, offers, roster)
-    if offer.seller_team == save.team_tag:
-        return _analyze_sale_of_our_player_email(save, email, offers, roster)
-    return []
+    body = _strip_tags(email.body).lower()
+    tag = (save.team_tag or "").lower()
+
+    we_sell = False
+    we_buy = False
+    if offer:
+        we_sell = offer.seller_team == save.team_tag
+        we_buy = offer.buyer_team == save.team_tag
+    if not we_sell and not we_buy:
+        # Body heuristics
+        if "в нашу организацию" in body or "в нашу команду" in body:
+            # They want OUR player
+            we_sell = True
+        elif "от имени" in body and tag and tag in body:
+            we_buy = True
+        elif nick and nick != "?":
+            p = save.get_player_by_nick(nick)
+            if p and p.team == save.team_tag:
+                we_sell = True
+            elif p and p.team and p.team != save.team_tag:
+                we_buy = True
+
+    if we_sell:
+        return _analyze_sale_of_our_player_email(save, email, offers, roster, nick)
+    if we_buy:
+        return _analyze_our_buy_email(save, email, offers, roster, nick)
+    return [
+        Recommendation(
+            priority="medium",
+            category="transfer",
+            title=f"Трансфер: {nick}",
+            detail="Не удалось определить покупка/продажа — откройте письмо в игре.",
+            meta={"nick": nick},
+        )
+    ]
 
 
-def _analyze_sale_of_our_player_email(save: SaveGame, email, offers: dict, roster: list) -> list[Recommendation]:
+def _analyze_transfer_by_tags(save: SaveGame, email, offers: dict, roster: list) -> list[Recommendation]:
+    nick = _extract_player_nick_from_mail(save, email)
+    return _analyze_transfer_thread(save, email, offers, roster, nick)
+
+
+def _analyze_sale_of_our_player_email(
+    save: SaveGame,
+    email,
+    offers: dict,
+    roster: list,
+    player_nick: str | None = None,
+) -> list[Recommendation]:
     """Someone wants to buy OUR player (we are seller)."""
     recs: list[Recommendation] = []
-    player_match = re.search(r'player:([^"<>]+)', email.subject, re.I)
-    player_nick = player_match.group(1) if player_match else "?"
+    if not player_nick:
+        player_nick = _extract_player_nick_from_mail(save, email) or "?"
     offer = _resolve_offer(email, offers, player_nick)
+    if offer and offer.player_nick:
+        player_nick = offer.player_nick
     player = save.get_player_by_nick(player_nick)
+    if not player and player_nick and player_nick != "?":
+        # prefix on roster
+        for cand in roster:
+            if cand.nick.lower().startswith(player_nick.lower()):
+                player = cand
+                player_nick = cand.nick
+                break
     if not player:
-        return recs
+        return [
+            Recommendation(
+                priority="high",
+                category="transfer",
+                title=f"ПРОДАЖА: оффер на {player_nick}",
+                detail=(
+                    "Кто-то хочет купить нашего игрока, но ник не сопоставился. "
+                    "Смотрите «Условия сделки» в письме."
+                ),
+                meta={"direction": "sell", "nick": player_nick},
+            )
+        ]
 
-    weak = pick_weakest_roster_player(roster, starters_only=True)
-    should_sell = weak and player.nick == weak.nick
+    from .person_eval import evaluate_player
+
+    verdict = evaluate_player(save, player)
+    should_sell = verdict.verdict in ("SELL", "REPLACE", "BENCH")
     total, _ = score_player(player, roster)
     body = _strip_tags(email.body).lower()
     unwilling = any(
@@ -669,7 +1377,7 @@ def _analyze_sale_of_our_player_email(save: SaveGame, email, offers: dict, roste
         unwilling = True
 
     ask = save.suggest_sell_fee(player, offer.offer_value if offer else 0)
-    buyer = offer.buyer_team if offer else "?"
+    buyer = offer.buyer_team if offer else (_extract_buyer_from_body(email.body) or "?")
     fee = offer.fee if offer else 0
     value = offer.offer_value if offer else 0
     counter = (
@@ -688,53 +1396,39 @@ def _analyze_sale_of_our_player_email(save: SaveGame, email, offers: dict, roste
         else ""
     )
 
+    if should_sell:
+        action = "ПРОДАТЬ"
+        tip = f"Слабое звено ({verdict.verdict}). Цель fee ≥{ask:,}."
+    elif fee >= ask * 0.9 or value >= ask * 0.9:
+        action = "МОЖНО ПРОДАТЬ"
+        tip = f"Цена около цели {ask:,}."
+    else:
+        action = "ДЕРЖАТЬ / КОНТР"
+        tip = f"Контр до ~{ask:,} или отказ."
+
     recs.append(
         Recommendation(
             priority="high",
             category="transfer",
-            title=f"Оффер на НАШЕГО {player_nick} от {buyer}",
+            title=f"{action}: {player_nick} → {buyer} (наша продажа)",
             detail=(
-                f"Они покупают у нас. Fee {fee:,}, value {value:,}, "
-                f"зарплата {(offer.salary if offer else 0):,}. "
-                f"Адекватная цена продажи ~{ask:,}. "
-                f"{counter_advice or ('Клуб/игрок упирается в сумму — контрите выше.' if unwilling else 'Можно торговаться.')}"
-            ),
-            meta={"direction": "sell", "ask": ask, "counter": counter or {}},
+                f"Они покупают у нас. Fee {fee:,}"
+                + (f" / value {value:,}" if value else "")
+                + f", их ЗП {(offer.salary if offer else 0):,}. "
+                f"Адекватная цена продажи ~{ask:,}. {tip} "
+                f"{counter_advice} "
+                f"{'Клуб/игрок упирается.' if unwilling else ''}"
+            ).strip(),
+            meta={
+                "direction": "sell",
+                "ask": ask,
+                "nick": player_nick,
+                "buyer": buyer,
+                "counter": counter or {},
+                "verdict": verdict.verdict,
+            },
         )
     )
-    if should_sell or player.morale < 35 or player.status in (3, 4, 5):
-        recs.append(
-            Recommendation(
-                priority="high",
-                category="transfer",
-                title=f"Рекомендация: ПРОДАТЬ {player_nick}",
-                detail=(
-                    f"Слабое/проблемное звено ({total:.1f}), мораль {player.morale}, "
-                    f"{player.status_name}. Принимайте от {buyer} от ~{ask:,} или контрите."
-                ),
-            )
-        )
-    elif value >= ask * 0.9 or fee >= ask * 0.9:
-        recs.append(
-            Recommendation(
-                priority="medium",
-                category="transfer",
-                title=f"Можно продать {player_nick}",
-                detail=f"Цена около цели {ask:,}. Продавайте, если нужен бюджет/слот.",
-            )
-        )
-    else:
-        recs.append(
-            Recommendation(
-                priority="medium",
-                category="transfer",
-                title=f"Держать {player_nick}",
-                detail=(
-                    f"Полезен (роль {role_name(player.role)}, skill {player.skill:.0f}). "
-                    f"Контр до ~{ask:,} или отказ."
-                ),
-            )
-        )
     return recs
 
 
@@ -840,11 +1534,17 @@ def _analyze_staff_transfer_email(
     ]
 
 
-def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) -> list[Recommendation]:
+def _analyze_our_buy_email(
+    save: SaveGame,
+    email,
+    offers: dict,
+    roster: list,
+    player_nick: str | None = None,
+) -> list[Recommendation]:
     """We are buying a player from another club."""
     recs: list[Recommendation] = []
-    player_match = re.search(r'player:([^"<>]+)', email.subject, re.I)
-    player_nick = player_match.group(1) if player_match else None
+    if not player_nick:
+        player_nick = _extract_player_nick_from_mail(save, email)
 
     offer = None
     for uid in email.offer_uuids:
@@ -859,6 +1559,12 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
     player = save.get_player_by_nick(offer.player_nick)
     if not player:
         return recs
+
+    # Safety: if somehow seller is us, this is a sale
+    if offer.seller_team == save.team_tag:
+        return _analyze_sale_of_our_player_email(
+            save, email, offers, roster, offer.player_nick
+        )
 
     body = _strip_tags(email.body).lower()
     deal_ready = _body_deal_ready(body)
@@ -896,7 +1602,7 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
                 detail=(
                     f"Игрок недавно в {player.team or offer.seller_team}. "
                     f"Не жмите сделку сейчас — лок до {unlock}. "
-                    f"{explain_player_score(player, roster)}"
+                    f"{explain_player_score(player, roster, short=True)}"
                 ),
                 meta={"direction": "buy", "locked": True},
             )
@@ -905,7 +1611,6 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
     weakest = pick_weakest_roster_player(roster, starters_only=True)
     gain = score_player(player, roster, target_role=player.role)[0]
     loss = score_player(weakest, roster)[0] if weakest else 0
-    # Fee suggestion even if calendar soft-lock (offer already live)
     fair = save.suggest_buy_fee(player) or max(3000, int(player.skill * 200))
     chance = save.estimate_transfer_accept_chance(player, offer.fee, offer.salary)
     if deal_ready:
@@ -943,6 +1648,9 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
         if deal_ready
         else ("Продавец упирается." if seller_pushback else "Идут переговоры.")
     )
+    replace_bit = ""
+    if useful and weakest:
+        replace_bit = f" Цель замены: {weakest.nick}."
     recs.append(
         Recommendation(
             priority="high" if useful or deal_ready else "medium",
@@ -950,11 +1658,11 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
             title=f"Наша покупка: {player.nick} у {offer.seller_team} (~{chance}%)",
             detail=(
                 f"{'БРАТЬ' if useful or deal_ready else 'Сомнительно'}. {status} "
-                f"{explain_player_score(player, roster)}. "
+                f"{explain_player_score(player, roster, short=True)}. "
                 f"Fee {offer.fee:,}, зарплата {offer.salary:,}, дата/срок ~{transfer_date}. "
                 f"Адекватная цена ~{fair:,}. "
                 f"{counter_advice} "
-                f"Шанс ~{chance}%.{soft_lock}"
+                f"Шанс ~{chance}%.{replace_bit}{soft_lock}"
             ),
             meta={
                 "direction": "buy",
@@ -967,4 +1675,5 @@ def _analyze_our_buy_email(save: SaveGame, email, offers: dict, roster: list) ->
             },
         )
     )
+    return recs
     return recs

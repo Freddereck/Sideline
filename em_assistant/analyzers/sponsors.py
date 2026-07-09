@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ..memory import media_rejection_count, recent_sponsor_rejections
 from ..models import Recommendation, SponsorDeal, SponsorProfile
 from ..save_loader import SaveGame
 
@@ -88,6 +89,13 @@ def _requirements_text(
 
 
 def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
+    try:
+        from ..memory import ingest_sponsor_rejections_from_save
+
+        ingest_sponsor_rejections_from_save(save)
+    except Exception:
+        pass
+
     ours = save.get_sponsors(ours_only=True)
     all_sponsors = save.get_sponsors()
     recs: list[Recommendation] = []
@@ -105,19 +113,66 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
     active_total = sum(s.active_cash for s in ours)
     pot_total = sum(s.potential_cash for s in ours)
     types = sorted({s.type_name for s in ours})
+    tiers = sorted({s.tier for s in ours})
+    power = save.team_power()
+    # Realistic tier band for this club
+    if power < 45:
+        aim, stretch = "D–C", "B"
+    elif power < 65:
+        aim, stretch = "C–B", "A"
+    elif power < 80:
+        aim, stretch = "B–A", "S"
+    else:
+        aim, stretch = "A–S", "S"
+    # Media rejections pull realistic aim down until PR/reach improves
+    media_n = media_rejection_count()
+    if media_n >= 2 and aim in ("B–A", "A–S"):
+        aim, stretch = "C–B", "B"
     recs.append(
         Recommendation(
             priority="high",
             category="sponsor",
-            title=f"Портфель: {len(ours)} спонсоров",
+            title=f"Портфель: {len(ours)} · тиры {', '.join(tiers) or '—'}",
             detail=(
-                f"Активные выплаты ~{active_total:,}/пакет, потенциал пакетов ~{pot_total:,}. "
-                f"Категории: {', '.join(types) if types else '—'}. "
-                f"В игре обычно 1 спонсор на категорию — апгрейд = замена в той же категории."
+                f"Выплаты ~{active_total:,}, потенциал ~{pot_total:,}. "
+                f"Сила ~{power:.0f} → берите {aim}, тянитесь к {stretch} при шансе ≥40%. "
+                "Тиры: D < C < B < A < S · обычно 1 спонсор на категорию."
             ),
-            meta={"kind": "summary", "count": len(ours), "active_cash": active_total},
+            meta={"kind": "summary", "count": len(ours), "aim_tier": aim},
         )
     )
+
+    # Media gate for Tier B+
+    media_n = media_rejection_count()
+    if media_n >= 1:
+        from .person_eval import format_hire_shortlist, recommend_staff_hire
+
+        staff = save.get_staff(team_only=True)
+        has_pr = any(s.staff_type & 32 for s in staff)
+        recent = recent_sponsor_rejections(5)
+        names = ", ".join(
+            r.get("sponsor") or "?"
+            for r in recent
+            if r.get("reason_code") == "media"
+        )[:80]
+        if not has_pr:
+            picks = recommend_staff_hire(save, 32, min_ovr=70, limit=2)
+            how = f"Нет PR-менеджера → наймите: {format_hire_shortlist(picks, staff_type=32, limit=2)}."
+        else:
+            how = "PR есть: закрывайте медиа-KPI текущих сделок и копите результаты/охват."
+        recs.append(
+            Recommendation(
+                priority="high",
+                category="sponsor",
+                title=f"Блокер Tier B+: медиа ({media_n} отказ)",
+                detail=(
+                    f"Отказы по охвату/PR"
+                    + (f": {names}" if names else "")
+                    + f". {how} Пока цельтесь в {aim}; B+ — после роста медиа."
+                ),
+                meta={"kind": "media_gate", "count": media_n},
+            )
+        )
 
     # Current sponsors detail
     for sp in sorted(ours, key=lambda s: (s.active_cash, s.max_cash), reverse=True):
@@ -126,27 +181,25 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
         status = (
             f"активно ~{sp.active_cash:,}"
             if sp.active_cash
-            else "контракт есть, активных cash-пакетов 0 — проверьте условия/выполнение"
+            else "контракт есть, cash 0 — проверьте условия"
         )
         recs.append(
             Recommendation(
                 priority="medium" if sp.active_cash else "high",
                 category="sponsor",
-                title=f"Сейчас: {sp.name} · {sp.type_name}",
+                title=f"Сейчас: {sp.name} · Tier {sp.tier} · {sp.type_name}",
                 detail=(
-                    f"{status}. Престиж {sp.prestige}/4, макс. пакет {sp.max_cash:,}, "
-                    f"страна {sp.country or '?'}. "
-                    f"Партнёры ещё: {', '.join([t for t in sp.teams if t != save.team_tag][:3]) or 'только мы'}. "
-                    f"Шанс продлить/улучшить условия ~{chance}%. "
-                    f"{'Что выполнить: ' + reqs + '.' if reqs else ''}"
+                    f"{status}. Макс пакет {sp.max_cash:,} ({sp.tier_hint}). "
+                    f"Шанс условий ~{chance}%. "
+                    f"{'Сделать: ' + reqs + '.' if reqs else ''}"
                 ),
                 meta={
                     "kind": "current",
                     "sid": sp.sid,
                     "name": sp.name,
+                    "tier": sp.tier,
                     "type": sp.type_name,
                     "chance": chance,
-                    "active_cash": sp.active_cash,
                 },
             )
         )
@@ -159,8 +212,11 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
             our_by_type[sp.sponsor_type] = sp
 
     upgrades: list[tuple[int, SponsorProfile, SponsorProfile]] = []
+    now = save.current_date
     for cand in all_sponsors:
         if cand.is_ours:
+            continue
+        if not cand.is_available(now):
             continue
         cur = our_by_type.get(cand.sponsor_type)
         if not cur:
@@ -184,22 +240,24 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
         # Prefer realistic upgrades; still show 1 stretch goal per category max later
         if chance < 22 and cand.prestige >= cur.prestige + 3:
             continue
+        # Media gate: don't push Tier B+ as "take now" while PR rejections pile up
+        if media_n >= 2 and cand.prestige >= 2 and chance < 45:
+            continue
         recs.append(
             Recommendation(
                 priority="high" if chance >= 40 and delta > 0 else "medium",
                 category="sponsor",
-                title=f"Заменить: {cur.name} → {cand.name} (~{chance}%)",
+                title=f"Взять: {cand.name} (Tier {cand.tier}) вместо {cur.name} (~{chance}%)",
                 detail=(
-                    f"Категория {cand.type_name}. Сейчас макс {cur.max_cash:,} / актив {cur.active_cash:,}, "
-                    f"кандидат макс {cand.max_cash:,} (престиж {cand.prestige} vs {cur.prestige}). "
-                    f"{'Свободен на рынке.' if not cand.teams else 'Уже у: ' + ', '.join(cand.teams[:3]) + '.'} "
-                    f"Шанс принятия ~{chance}%. "
-                    f"{'Условия пакета: ' + reqs + '.' if reqs else ''}"
+                    f"{cand.type_name}: {cur.tier}→{cand.tier}, пакет {cur.max_cash:,}→{cand.max_cash:,}. "
+                    f"{'Свободен.' if not cand.teams else 'Уже у: ' + ', '.join(cand.teams[:2]) + '.'} "
+                    f"{'Условия: ' + reqs + '.' if reqs else ''}"
                 ),
                 meta={
                     "kind": "upgrade",
                     "from": cur.name,
                     "to": cand.name,
+                    "tier": cand.tier,
                     "chance": chance,
                     "type": cand.type_name,
                 },
@@ -222,21 +280,22 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
                 Recommendation(
                     priority="low",
                     category="sponsor",
-                    title=f"Долгосрок: {cur.name} → {cand.name} (~{chance}%)",
+                    title=f"Позже: Tier {cand.tier} {cand.name} (~{chance}%)",
                     detail=(
-                        f"{cand.type_name}: престиж {cand.prestige}, макс {cand.max_cash:,}. "
-                        f"Сейчас рано — поднимите силу/PR команды. "
-                        f"{'Условия пакета: ' + reqs + '.' if reqs else ''}"
+                        f"Вместо {cur.name}: пакет {cand.max_cash:,}. Пока рано — копите силу/PR."
                     ),
-                    meta={"kind": "stretch", "chance": chance, "to": cand.name},
+                    meta={"kind": "stretch", "chance": chance, "to": cand.name, "tier": cand.tier},
                 )
             )
 
-    # Fill empty categories (we don't have)
+    # Fill empty categories (we don't have) — skip locked/unavailable
     owned_types = set(our_by_type)
     fills: list[tuple[int, SponsorProfile]] = []
+    now = save.current_date
     for cand in all_sponsors:
         if cand.is_ours or cand.sponsor_type in owned_types:
+            continue
+        if not cand.is_available(now):
             continue
         if cand.prestige >= 4 and save.team_power() < 60:
             continue  # too elite for now
@@ -255,17 +314,16 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
             Recommendation(
                 priority="medium" if chance >= 35 else "low",
                 category="sponsor",
-                title=f"Новая категория: {cand.name} · {cand.type_name} (~{chance}%)",
+                title=f"Предложить: {cand.name} · Tier {cand.tier} · {cand.type_name} (~{chance}%)",
                 detail=(
-                    f"У вас ещё нет {cand.type_name}. Макс. пакет ~{cand.max_cash:,}, "
-                    f"престиж {cand.prestige}/4. "
-                    f"{'Свободен.' if not cand.teams else 'Конкуренты: ' + ', '.join(cand.teams[:3]) + '.'} "
-                    f"Шанс ~{chance}%. "
-                    f"{'Условия пакета: ' + reqs + '.' if reqs else ''}"
+                    f"Категории ещё нет. Пакет ~{cand.max_cash:,} ({cand.tier_hint}). "
+                    f"{'Свободен.' if not cand.teams else 'Конкуренты: ' + ', '.join(cand.teams[:2]) + '.'} "
+                    f"{'Условия: ' + reqs + '.' if reqs else ''}"
                 ),
                 meta={
                     "kind": "new",
                     "name": cand.name,
+                    "tier": cand.tier,
                     "chance": chance,
                     "type": cand.type_name,
                 },
@@ -273,6 +331,32 @@ def analyze_sponsors(save: SaveGame) -> list[Recommendation]:
         )
         if len(seen_types) >= 4:
             break
+
+    # Locked sponsors worth watching (don't propose)
+    locked_bits = []
+    for cand in all_sponsors:
+        if cand.is_ours or cand.is_available(now):
+            continue
+        if cand.prestige < 2:
+            continue
+        if cand.sponsor_type in owned_types and cand.prestige <= our_by_type.get(
+            cand.sponsor_type, cand
+        ).prestige:
+            continue
+        until = cand.available_from.strftime("%d.%m.%Y") if cand.available_from else "?"
+        locked_bits.append(f"{cand.name} (Tier {cand.tier}, {cand.type_name}) с {until}")
+        if len(locked_bits) >= 3:
+            break
+    if locked_bits:
+        recs.append(
+            Recommendation(
+                priority="low",
+                category="sponsor",
+                title="Пока недоступны (красный лок)",
+                detail="; ".join(locked_bits) + " — не предлагать до даты.",
+                meta={"kind": "locked"},
+            )
+        )
 
     if len(recs) <= 1:
         recs.append(

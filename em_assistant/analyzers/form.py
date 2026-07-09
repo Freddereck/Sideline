@@ -93,10 +93,10 @@ def analyze_form(save: SaveGame) -> list[Recommendation]:
     if weak_lines:
         recs.append(
             Recommendation(
-                priority="high",
+                priority="low",
                 category="form",
-                title="Ротация по форме",
-                detail="\n".join(weak_lines[:5]) + "\nДействие: сравните с запасом и дайте отдых.",
+                title="Форма: слабые в основе",
+                detail="\n".join(weak_lines[:5]),
                 meta={"kind": "rotation_watch", "players": weak_meta},
             )
         )

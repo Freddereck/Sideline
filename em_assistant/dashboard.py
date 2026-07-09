@@ -252,7 +252,8 @@ def _overview_recs(
             )
         )
     high_form = [rec for rec in (form_recs or []) if rec.priority == "high"]
-    if high_form:
+    # Don't spam overview with form rotation — maps tab already has it
+    if False and high_form:
         recs.append(
             Recommendation(
                 priority="high",

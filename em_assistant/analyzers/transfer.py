@@ -77,12 +77,20 @@ def analyze_transfers(save: SaveGame, budget_hint: int | None = None) -> list[Re
                 )
             )
 
-    # Incoming buys of OUR players (we are seller)
-    active_sales = [
-        o for o in offers
-        if o.is_active and o.seller_team == save.team_tag
+    # Incoming buys of OUR players (we are seller) — include recent inactive bids
+    sales = [
+        o
+        for o in offers
+        if o.seller_team == save.team_tag
+        and (o.is_active or o.fee > 0)
     ]
-    for offer in active_sales[:6]:
+    # Prefer active first
+    sales.sort(key=lambda o: (o.is_active, o.fee), reverse=True)
+    seen_sale_nicks: set[str] = set()
+    for offer in sales[:8]:
+        if offer.player_nick in seen_sale_nicks:
+            continue
+        seen_sale_nicks.add(offer.player_nick)
         staff = save.get_staff_by_uid(offer.player_nick)
         if staff:
             from .person_eval import evaluate_staff_member
@@ -133,7 +141,7 @@ def analyze_transfers(save: SaveGame, budget_hint: int | None = None) -> list[Re
             Recommendation(
                 priority=priority,
                 category="transfer",
-                title=f"Покупка НАШЕГО {offer.player_nick}: оффер от {offer.buyer_team}",
+                title=f"ПРОДАЖА: {offer.player_nick} → {offer.buyer_team}",
                 detail=(
                     f"Они предлагают fee {offer.fee:,} / value {offer.offer_value:,}, "
                     f"зарплата {offer.salary:,}. {verdict}. "

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from ..memory import player_history
 from ..models import PlayerProfile, Recommendation
 from ..save_loader import SaveGame, role_name
 from .person_eval import evaluate_player
@@ -76,9 +75,14 @@ def analyze_scouting(save: SaveGame) -> list[Recommendation]:
                 title=f"Нужны роли: {', '.join(missing_specs)}",
                 detail=(
                     "Ищите в скаутинге по техническим ролям игры: "
-                    "IGL, AWPer, Rifler, Support, Lurker, 2nd Sniper "
-                    "(часто как Rifler+Support / Rifler+Lurker / AWPer+Support). "
-                    f"Сейчас в основе не закрыто: {', '.join(missing_specs)}."
+                    "IGL, AWPer, Rifler, Support, Lurker, Entry, 2nd Sniper "
+                    "(часто как Rifler+Support / Rifler+Lurker / Rifler+Entry / AWPer+Support). "
+                    f"Сейчас в основе не закрыто: {', '.join(missing_specs)}. "
+                    + (
+                        "Entry = secondary Entry (Rifler+Entry), не отдельный primary."
+                        if "Entry" in missing_specs
+                        else ""
+                    )
                 ),
                 meta={"kind": "specialty_gaps", "missing": missing_specs},
             )
@@ -182,7 +186,7 @@ def analyze_scouting(save: SaveGame) -> list[Recommendation]:
         recs.append(rec)
 
     if plans:
-        for plan in plans[:6]:
+        for plan in _dedupe_plans_by_slot(plans)[:5]:
             recs.append(_plan_to_rec(save, plan, budget, deferred=False))
     else:
         # Show path: sell weak link → then buy
@@ -190,11 +194,16 @@ def analyze_scouting(save: SaveGame) -> list[Recommendation]:
         for out, verdict in replace_targets[:2]:
             ask = save.suggest_sell_fee(out)
             sale_bits.append(f"продать {out.nick} (цель fee ≥{ask:,})")
-        for plan in deferred[:4]:
+        deferred_unique = _dedupe_plans_by_slot(deferred)
+        for plan in deferred_unique[:4]:
             if any(p["player"].nick == plan["player"].nick for p in plans):
                 continue
-            recs.append(_plan_to_rec(save, plan, budget, deferred=True, sale_hint="; ".join(sale_bits)))
-        if not deferred:
+            recs.append(
+                _plan_to_rec(
+                    save, plan, budget, deferred=True, sale_hint="; ".join(sale_bits)
+                )
+            )
+        if not deferred_unique:
             recs.append(
                 Recommendation(
                     priority="medium",
@@ -325,6 +334,40 @@ def _budget_gate_rec(budget: dict) -> Recommendation:
     )
 
 
+def _dedupe_plans_by_slot(plans: list[dict]) -> list[dict]:
+    """One primary plan per outgoing player; keep runner-up as alt_nick."""
+    best_by_out: dict[str, dict] = {}
+    alts: dict[str, list[str]] = {}
+    ordered = sorted(
+        plans,
+        key=lambda p: (
+            p.get("spec") is not None,
+            p.get("gain", 0),
+            p.get("power_delta", 0),
+            p.get("score", 0),
+        ),
+        reverse=True,
+    )
+    for plan in ordered:
+        out_nick = plan["replaces"].nick
+        if out_nick not in best_by_out:
+            best_by_out[out_nick] = plan
+            continue
+        alts.setdefault(out_nick, []).append(plan["player"].nick)
+    out: list[dict] = []
+    for plan in best_by_out.values():
+        nick = plan["replaces"].nick
+        runners = alts.get(nick) or []
+        if runners:
+            plan = {**plan, "alt_nick": runners[0], "alt_nicks": runners[:2]}
+        out.append(plan)
+    out.sort(
+        key=lambda p: (p.get("spec") is not None, p.get("gain", 0), p.get("power_delta", 0)),
+        reverse=True,
+    )
+    return out
+
+
 def _build_buy_plans(
     save: SaveGame,
     roster: list[PlayerProfile],
@@ -339,57 +382,79 @@ def _build_buy_plans(
     available = int(budget.get("available") or 0)
     plans: list[dict] = []
     seen: set[str] = set()
+    claimed_out: set[str] = set()
 
     def _affordable(price: int) -> bool:
         if not afford_only:
             return True
         return price <= available
 
-    # 1) Specialty fills tied to weakest replaceable starter
-    primary_out = replace_targets[0][0] if replace_targets else None
+    def _eligible(player: PlayerProfile) -> bool:
+        if not player or player.nick in seen:
+            return False
+        if player.retired:
+            return False
+        if player.transfer_locked or save.calendar_transfer_lock(player):
+            return False
+        return True
+
+    # 1) Specialty fills — prefer replacing the weakest who doesn't cover the need
     for spec in missing_specs:
+        best = None
         for listing in listings:
             player = save.get_player_by_nick(listing.nick)
-            if not player or player.nick in seen:
-                continue
-            if player.transfer_locked or save.calendar_transfer_lock(player):
+            if not _eligible(player):
                 continue
             if not _player_matches_need(player, spec):
                 continue
             if not _affordable(listing.price):
                 continue
-            if not primary_out:
+            # Pick replace target: weakest without this specialty, else primary
+            out = None
+            for cand_out, _v in replace_targets:
+                if cand_out.nick in claimed_out:
+                    continue
+                if not cand_out.covers_tech_role(spec):
+                    out = cand_out
+                    break
+            if out is None:
+                for cand_out, _v in replace_targets:
+                    if cand_out.nick not in claimed_out:
+                        out = cand_out
+                        break
+            if out is None:
                 continue
-            out = primary_out
             gain = score_player(player, roster, target_role=out.role)[0]
             loss = score_player(out, roster)[0]
             if gain <= loss + 2:
                 continue
             power_delta = _power_delta(save, out, player)
-            plans.append(
-                {
-                    "player": player,
-                    "listing": listing,
-                    "replaces": out,
-                    "reason": f"закрыть {spec}",
-                    "spec": spec,
-                    "gain": gain - loss,
-                    "power_delta": power_delta,
-                    "score": gain,
-                }
-            )
-            seen.add(player.nick)
-            break
+            cand = {
+                "player": player,
+                "listing": listing,
+                "replaces": out,
+                "reason": f"закрыть {spec}",
+                "spec": spec,
+                "gain": gain - loss,
+                "power_delta": power_delta,
+                "score": gain,
+            }
+            if best is None or cand["gain"] > best["gain"]:
+                best = cand
+        if best:
+            plans.append(best)
+            seen.add(best["player"].nick)
+            claimed_out.add(best["replaces"].nick)
 
-    # 2) Straight upgrades for each SELL/REPLACE target
+    # 2) Straight upgrades for each SELL/REPLACE target (one best each)
     for out, _verdict in replace_targets[:3]:
+        if out.nick in claimed_out:
+            continue
         loss = score_player(out, roster)[0]
         best = None
         for listing in listings:
             player = save.get_player_by_nick(listing.nick)
-            if not player or player.nick in seen:
-                continue
-            if player.transfer_locked or save.calendar_transfer_lock(player):
+            if not _eligible(player):
                 continue
             if not _affordable(listing.price):
                 continue
@@ -414,6 +479,7 @@ def _build_buy_plans(
         if best:
             plans.append(best)
             seen.add(best["player"].nick)
+            claimed_out.add(out.nick)
 
     plans.sort(
         key=lambda p: (p.get("spec") is not None, p["gain"], p["power_delta"]),
@@ -436,6 +502,10 @@ def _locked_watchlist(
     recs: list[Recommendation] = []
     out = replace_targets[0][0] if replace_targets else None
     loss = score_player(out, roster)[0] if out else 0
+    budget = save.transfer_spend_budget()
+    available = int(budget.get("available") or 0)
+    fa_listings = save.get_transfer_listings(min_skill=70, limit=80)
+
     for listing in save.get_completed_transfers():
         player = save.get_player_by_nick(listing.nick)
         if not player:
@@ -445,6 +515,7 @@ def _locked_watchlist(
         unlock = player.transfer_unlock
         useful = False
         reason = "сильный профиль"
+        spec_hit = None
         if out:
             gain = score_player(player, roster, target_role=out.role)[0]
             if gain > loss + 5:
@@ -454,25 +525,69 @@ def _locked_watchlist(
             if _player_matches_need(player, spec):
                 useful = True
                 reason = f"кандидат на {spec}"
+                spec_hit = spec
                 break
         if not useful:
             continue
         unlock_s = unlock.strftime("%d.%m.%Y") if unlock else "?"
+
+        # Interim FA while waiting for lock (ignore tight budget — note if need sale)
+        alt_bit = ""
+        best_alt = None
+        best_gain = 0.0
+        for fl in fa_listings:
+            alt = save.get_player_by_nick(fl.nick)
+            if not alt or alt.nick == player.nick:
+                continue
+            if alt.transfer_locked or save.calendar_transfer_lock(alt):
+                continue
+            if spec_hit and not _player_matches_need(alt, spec_hit):
+                # still allow same-role upgrade vs out
+                if not (out and _player_matches_need(alt, out.role_label.split("+")[0] if out.role_label else "")):
+                    if out and not (
+                        (out.role == 2 and alt.role == 2) or (out.role == alt.role)
+                    ):
+                        continue
+            if out:
+                g = score_player(alt, roster, target_role=out.role)[0] - loss
+            else:
+                g = score_player(alt, roster)[0]
+            # Prefer affordable, but keep best overall as fallback
+            afford_bonus = 5.0 if (not available or fl.price <= available) else 0.0
+            score = g + afford_bonus
+            if best_alt is None or score > best_gain:
+                best_gain = score
+                best_alt = (alt, fl, g)
+        if best_alt:
+            alt, fl, g = best_alt
+            whom = f"вместо {out.nick}" if out else "в основу"
+            need_sale = available and fl.price > available
+            money = (
+                f"fee ~{fl.price:,} — сначала продайте слабого (лимит ~{available:,})"
+                if need_sale
+                else f"fee ~{fl.price:,}, влезает в бюджет"
+            )
+            alt_bit = (
+                f" Пока лок: FA {alt.nick} ({alt.role_label}, TW {alt.language_skill:.0f}, "
+                f"{money}) {whom}."
+            )
+        else:
+            alt_bit = " Пока лок: ищите FA с нужной ролью / высоким Teamwork."
+
         recs.append(
             Recommendation(
-                priority="low",
+                priority="medium",
                 category="scout",
-                title=f"Шортлист (лок до {unlock_s}): {player.nick}",
+                title=f"Ждать {player.nick} до {unlock_s}",
                 detail=(
-                    f"НЕ предлагать оффер сейчас — переговоры недоступны до {unlock_s}. "
-                    f"{reason}. {explain_player_score(player, roster)}. "
-                    f"Последний переход: fee {listing.price:,}, ЗП {listing.salary:,}."
+                    f"Не офферить сейчас. {reason}.{alt_bit}"
                 ),
                 meta={
                     "nick": player.nick,
                     "locked": True,
                     "unlock": unlock_s,
                     "watchlist": True,
+                    "alt": best_alt[0].nick if best_alt else None,
                 },
             )
         )
@@ -499,39 +614,28 @@ def _plan_to_rec(
         offer_salary=listing.salary or player.salary,
     )
     fair = save.suggest_buy_fee(player) or listing.price
-    hist = player_history(player.nick)
-    hist_bit = ""
-    if hist:
-        last = hist[-1]
-        kind = "аренда" if last.get("kind") == "loan" else "трансфер"
-        fee = int(last.get("fee") or 0)
-        hist_bit = (
-            f" Память: {kind} {last.get('from_team') or '?'}→{last.get('to_team') or '?'}"
-            + (f", fee {fee:,}" if fee else "")
-            + "."
-        )
-
-    d = float(plan.get("power_delta") or 0)
-    power_bit = (
-        f" Ожидаемый вклад в силу основы: {d:+.0f} к skill "
-        f"(турнирный шанс {'↑' if d >= 5 else 'чуть ↑' if d > 0 else 'без роста'})."
+    alt = plan.get("alt_nick")
+    why = (
+        f"Лучший на слот {replaces.nick}: +{plan['gain']:.0f} к оценке"
+        + (f", запасной {alt}" if alt else "")
+        + "."
     )
 
+    d = float(plan.get("power_delta") or 0)
     if deferred:
-        prefix = "После продажи/накопления"
-        afford = (
-            f" Сейчас свободно лишь {budget['available']:,}. "
-            + (f"Сначала: {sale_hint}. " if sale_hint else "")
-            + "Потом открывайте переговоры."
+        prefix = "После продажи"
+        action = (
+            (f"Сначала: {sale_hint}. " if sale_hint else "")
+            + f"Потом оффер {player.nick}."
         )
         priority = "medium"
     else:
         prefix = "Цель"
-        afford = ""
+        action = f"Открыть переговоры · шанс ~{chance}%."
         if listing.price > budget["available"]:
-            afford = " Дорого для текущего резерва."
+            action = "Дорого для резерва — копите или продайте слабого."
         elif budget["mode"] == "careful":
-            afford = " Бюджет осторожный — один точечный трансфер."
+            action = "Один точечный трансфер, не жгите кассу."
         priority = "high"
 
     title_role = plan.get("spec") or player.role_label
@@ -543,13 +647,9 @@ def _plan_to_rec(
             + (f" · ~{chance}%" if not deferred else "")
         ),
         detail=(
-            f"Зачем: {plan['reason']}. Заменяем {replaces.nick} "
-            f"({replaces.role_label}, оценка {score_player(replaces, roster)[0]:.0f}). "
-            f"Кандидат: {player.role_label}. Прирост оценки +{plan['gain']:.1f}. "
-            f"{explain_player_score(player, roster, target_role=replaces.role)}. "
-            f"Рынок: {listing.from_team}, fee ~{listing.price:,} (справедл. ~{fair:,}), "
-            f"ЗП {listing.salary:,}, возраст {listing.age}. Шанс ~{chance}%."
-            f"{power_bit}{afford}{hist_bit}"
+            f"{why} {explain_player_score(player, roster, target_role=replaces.role, short=True)}. "
+            f"Fee ~{listing.price:,} (справедл. ~{fair:,}), ЗП {listing.salary:,}. "
+            f"Сила основы {d:+.0f} skill. {action}"
         ),
         meta={
             "nick": player.nick,
@@ -564,6 +664,8 @@ def _plan_to_rec(
             "locked": False,
             "deferred": deferred,
             "power_delta": round(d, 1),
+            "alt": alt,
+            "primary": True,
         },
     )
 

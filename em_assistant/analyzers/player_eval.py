@@ -281,6 +281,7 @@ def explain_player_score(
     *,
     target_role: int | None = None,
     target_map: int | None = None,
+    short: bool = False,
 ) -> str:
     total, breakdown = score_player(
         player, roster, target_role=target_role, target_map=target_map
@@ -293,6 +294,21 @@ def explain_player_score(
     if player.transfer_locked and player.transfer_unlock:
         lock = f" Лок переговоров до {player.transfer_unlock.strftime('%d.%m.%Y')}."
     age = f", {player.age} лет" if player.age else ""
+    if short:
+        # One compact line for overlay / scout cards
+        bits = [
+            f"оценка {total:.0f}",
+            f"skill {breakdown['skill']:.0f}",
+            f"PR {breakdown['pr']:.0f}",
+            player.role_label,
+        ]
+        if player.age:
+            bits.append(f"{player.age}л")
+        # Keep only the strongest attr hint before first ';'
+        tip = (attr_note or "").split(";")[0].strip()
+        if tip:
+            bits.append(tip)
+        return ", ".join(bits)
     return (
         f"Оценка {total:.1f} | форма/skill {breakdown['skill']:.0f}, PR {breakdown['pr']:.0f}, "
         f"роль {player.role_label}, {slot}{age}; {attr_note}; {chem_note}. "

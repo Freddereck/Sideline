@@ -14,7 +14,23 @@ def _avg(values: list[float]) -> float:
 def analyze_last_loss(save: SaveGame) -> list[Recommendation]:
     maps = save.iter_map_results()
     losses = [m for m in maps if not m.won]
+    # Prefer roster history when MapOverallRecord is incomplete / wrong map
+    roster_maps = save.iter_recent_team_maps_from_roster(16)
+    roster_losses = [m for m in roster_maps if not m.get("won")]
+    if roster_losses:
+        last_r = roster_losses[-1]
+        # If MapStats last loss disagrees on map/date, trust denser roster history
+        if not losses or (
+            losses[-1].map_index != last_r["map_index"]
+            or (
+                losses[-1].date
+                and abs((losses[-1].date - last_r["date"]).total_seconds()) > 86400
+            )
+        ):
+            return _analyze_roster_map_loss(save, last_r)
     if not losses:
+        if roster_losses:
+            return _analyze_roster_map_loss(save, roster_losses[-1])
         return [
             Recommendation(
                 priority="low",
@@ -28,6 +44,28 @@ def analyze_last_loss(save: SaveGame) -> list[Recommendation]:
 
 def analyze_last_map(save: SaveGame) -> list[Recommendation]:
     maps = save.iter_map_results()
+    roster_maps = save.iter_recent_team_maps_from_roster(12)
+    if roster_maps and (
+        not maps
+        or (
+            maps[-1].date
+            and roster_maps[-1]["date"]
+            and roster_maps[-1]["date"] > maps[-1].date
+        )
+        or (maps and maps[-1].map_index != roster_maps[-1]["map_index"])
+    ):
+        last_r = roster_maps[-1]
+        if last_r.get("won"):
+            return [
+                Recommendation(
+                    priority="low",
+                    category="match",
+                    title=f"Последняя карта: {last_r['map_name']} (победа)",
+                    detail="По истории состава. Детали MapStats могут отставать.",
+                    meta={"map": last_r["map_name"], "won": True},
+                )
+            ]
+        return _analyze_roster_map_loss(save, last_r)
     if not maps:
         return [
             Recommendation(
@@ -41,6 +79,28 @@ def analyze_last_map(save: SaveGame) -> list[Recommendation]:
     if last.won:
         return _analyze_map_win(save, last)
     return _analyze_map_loss(save, last)
+
+
+def _analyze_roster_map_loss(save: SaveGame, row: dict) -> list[Recommendation]:
+    map_name = row.get("map_name") or MAP_NAMES.get(row.get("map_index", -1), "?")
+    date = row.get("date")
+    date_str = date.strftime("%d.%m") if date else "?"
+    return [
+        Recommendation(
+            priority="high",
+            category="match",
+            title=f"Тренировать {map_name}",
+            detail=(
+                f"Поражение ~{date_str} на {map_name} (история состава, {row.get('votes', 0)} записей). "
+                f"Добавьте карту в недельный план и проверьте тактики CT/T."
+            ),
+            meta={
+                "map": map_name,
+                "map_index": row.get("map_index"),
+                "source": "roster_history",
+            },
+        )
+    ]
 
 
 def _analyze_map_loss(save: SaveGame, match: MapResult) -> list[Recommendation]:

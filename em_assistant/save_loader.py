@@ -522,6 +522,13 @@ class SaveGame:
         transfer_unlock = None
         transfer_locked = False
         nick = str(record[0])
+        uid = nick
+        # Rare generated players: [0]=uuid, [1]=nick
+        if len(nick) == 36 and "-" in nick and len(record) > 1 and record[1]:
+            maybe = str(record[1])
+            if maybe and len(maybe) < 40 and "Generated/" not in maybe:
+                nick = maybe
+                uid = str(record[0])
         if len(record) > 11 and isinstance(record[11], list) and record[11]:
             contract_start = self._ts_to_dt(record[11][1] if len(record[11]) > 1 else None)
             contract_end = self._ts_to_dt(record[11][2] if len(record[11]) > 2 else None)
@@ -588,11 +595,21 @@ class SaveGame:
             status_name=STATUS_NAMES.get(status, f"Статус #{status}"),
             is_starter=is_starter,
             is_bench=is_bench,
-            contract_start=contract_start,
-            contract_end=contract_end,
+            contract_start=self._ts_to_dt(
+                record[11][0] if isinstance(record[11], list) and record[11] else None
+            )
+            if len(record) > 11
+            else None,
+            contract_end=self._ts_to_dt(
+                record[11][2] if isinstance(record[11], list) and len(record[11]) > 2 else None
+            )
+            if len(record) > 11
+            else None,
             transfer_unlock=transfer_unlock,
             transfer_locked=transfer_locked,
             age=age,
+            uid=uid,
+            retired=bool(record[43]) if len(record) > 43 and record[43] is not None else False,
         )
 
     def has_active_buy_offer(self, nick: str) -> bool:
@@ -687,6 +704,8 @@ class SaveGame:
             if skill < min_skill:
                 continue
             player = self._parse_player_record(record)
+            if player.retired:
+                continue
             if not include_locked and (
                 player.transfer_locked or self.calendar_transfer_lock(player)
             ):
@@ -755,8 +774,30 @@ class SaveGame:
         }
 
     def get_player_by_nick(self, nick: str) -> Optional[PlayerProfile]:
+        needle = str(nick or "")
+        if not needle:
+            return None
         for record in self.iter_player_records():
-            if record and record[0] == nick:
+            if not record:
+                continue
+            if record[0] == needle:
+                return self._parse_player_record(record)
+            # uuid-keyed record: nick in [1]
+            if (
+                len(record) > 1
+                and str(record[1]) == needle
+                and isinstance(record[0], str)
+                and len(str(record[0])) == 36
+            ):
+                return self._parse_player_record(record)
+        return None
+
+    def get_player_by_uid(self, uid: str) -> Optional[PlayerProfile]:
+        needle = str(uid or "")
+        if not needle:
+            return None
+        for record in self.iter_player_records():
+            if record and str(record[0]) == needle:
                 return self._parse_player_record(record)
         return None
 
@@ -1191,6 +1232,14 @@ class SaveGame:
                     offer_uuids = [str(x) for x in payload if isinstance(x, str)]
 
             is_read = bool(entry[8]) if len(entry) > 8 else True
+            body_low = body.lower()
+            tag = (self.team_tag or "").lower()
+            is_outgoing = False
+            if tag:
+                if f"от имени {tag}" in body_low:
+                    is_outgoing = True
+                elif "рады направить вам официальное предложение" in body_low:
+                    is_outgoing = True
             emails.append(
                 EmailMessage(
                     subject=subject,
@@ -1200,54 +1249,137 @@ class SaveGame:
                     player_nicks=player_nicks,
                     offer_uuids=offer_uuids,
                     is_read=is_read,
+                    is_outgoing=is_outgoing,
                 )
             )
         return emails
 
+    def _parse_transfer_offer_row(self, entry: list) -> TransferOffer | None:
+        if not isinstance(entry, list) or len(entry) < 16:
+            return None
+        nick = str(entry[3] or "")
+        if not nick:
+            return None
+        expires = None
+        if entry[1] is not None and hasattr(entry[1], "seconds"):
+            try:
+                expires = datetime.fromtimestamp(entry[1].seconds, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                expires = None
+        player_willing = True
+        counter_fee = 0
+        if len(entry) > 25:
+            player_willing = not bool(entry[25]) if entry[25] is not None else True
+        if len(entry) > 22 and entry[22] is True:
+            player_willing = False
+        if len(entry) > 24 and entry[24]:
+            try:
+                counter_fee = int(entry[24])
+            except (TypeError, ValueError):
+                counter_fee = 0
+        return TransferOffer(
+            player_nick=nick,
+            buyer_team=str(entry[5]) if entry[5] else "?",
+            seller_team=str(entry[6]) if entry[6] else "?",
+            fee=int(entry[7]) if entry[7] is not None else 0,
+            salary=int(entry[8]) if entry[8] is not None else 0,
+            counter_salary=int(entry[9]) if len(entry) > 9 and entry[9] else 0,
+            negotiation_round=int(entry[17]) if len(entry) > 17 and entry[17] is not None else 0,
+            offer_value=int(entry[18]) if len(entry) > 18 and entry[18] is not None else 0,
+            is_active=bool(entry[11]) if len(entry) > 11 else False,
+            email_uuid=str(entry[15]) if len(entry) > 15 else "",
+            expires=expires,
+            player_willing=player_willing,
+            counter_fee=counter_fee,
+        )
+
     def get_transfer_offers(self) -> list[TransferOffer]:
+        """Live talks: SlotData[4]. Incoming bids often live in SlotData[5] too."""
         if getattr(self, "_transfer_offers_cache", None) is not None:
             return self._transfer_offers_cache
         offers: list[TransferOffer] = []
-        for entry in self.slot_data[4]:
-            if not isinstance(entry, list) or len(entry) < 16:
+        seen_uuid: set[str] = set()
+        for entry in self.slot_data[4] if len(self.slot_data) > 4 else []:
+            parsed = self._parse_transfer_offer_row(entry)
+            if not parsed:
                 continue
-            expires = None
-            if entry[1] is not None and hasattr(entry[1], "seconds"):
-                try:
-                    expires = datetime.fromtimestamp(entry[1].seconds, tz=timezone.utc)
-                except (OSError, OverflowError, ValueError):
-                    expires = None
-            player_willing = True
-            counter_fee = 0
-            if len(entry) > 25:
-                player_willing = not bool(entry[25]) if entry[25] is not None else True
-                # entry[25] True often means seller rejected / hard counter pending
-            if len(entry) > 22 and entry[22] is True:
-                player_willing = False
-            if len(entry) > 24 and entry[24]:
-                try:
-                    counter_fee = int(entry[24])
-                except (TypeError, ValueError):
-                    counter_fee = 0
-            offers.append(
-                TransferOffer(
-                    player_nick=str(entry[3]),
-                    buyer_team=str(entry[5]) if entry[5] else "?",
-                    seller_team=str(entry[6]) if entry[6] else "?",
-                    fee=int(entry[7]) if entry[7] is not None else 0,
-                    salary=int(entry[8]) if entry[8] is not None else 0,
-                    counter_salary=int(entry[9]) if len(entry) > 9 and entry[9] else 0,
-                    negotiation_round=int(entry[17]) if len(entry) > 17 and entry[17] is not None else 0,
-                    offer_value=int(entry[18]) if len(entry) > 18 and entry[18] is not None else 0,
-                    is_active=bool(entry[11]) if len(entry) > 11 else False,
-                    email_uuid=str(entry[15]) if len(entry) > 15 else "",
-                    expires=expires,
-                    player_willing=player_willing,
-                    counter_fee=counter_fee,
-                )
-            )
+            offers.append(parsed)
+            if parsed.email_uuid:
+                seen_uuid.add(parsed.email_uuid)
+        # SlotData[5] = deals / bids (completed + some live incoming sales)
+        for entry in self.slot_data[5] if len(self.slot_data) > 5 else []:
+            parsed = self._parse_transfer_offer_row(entry)
+            if not parsed:
+                continue
+            if parsed.email_uuid and parsed.email_uuid in seen_uuid:
+                continue
+            # Skip staff UUID rows and junk
+            nick = parsed.player_nick
+            if len(nick) >= 32 and "-" in nick:
+                continue
+            tag = self.team_tag or ""
+            involves_us = parsed.buyer_team == tag or parsed.seller_team == tag
+            if not involves_us:
+                continue
+            # Prefer live bids; keep inactive only if seller is us (incoming purchase of our player)
+            if not parsed.is_active and parsed.seller_team != tag:
+                continue
+            offers.append(parsed)
+            if parsed.email_uuid:
+                seen_uuid.add(parsed.email_uuid)
         self._transfer_offers_cache = offers
         return offers
+
+    def iter_recent_team_maps_from_roster(self, limit: int = 12) -> list[dict]:
+        """Fallback map history from player records[12] when MapOverallRecord is thin."""
+        events: list[tuple[datetime, int, bool]] = []
+        for record in self.iter_player_records():
+            if not isinstance(record, list) or len(record) < 13:
+                continue
+            team = record[6] if len(record) > 6 else None
+            if team != self.team_tag:
+                continue
+            hist = record[12]
+            if not isinstance(hist, list) or len(hist) < 2:
+                continue
+            rows = hist[1] if isinstance(hist[1], list) else []
+            for row in rows:
+                if not isinstance(row, list) or len(row) < 3:
+                    continue
+                ts = row[0]
+                if not hasattr(ts, "seconds"):
+                    continue
+                try:
+                    dt = datetime.fromtimestamp(ts.seconds, tz=timezone.utc)
+                    mi = int(row[1])
+                    won = bool(row[2])
+                except (TypeError, ValueError, OSError, OverflowError):
+                    continue
+                events.append((dt, mi, won))
+        if not events:
+            return []
+        buckets: dict[tuple[str, int], list[bool]] = {}
+        for dt, mi, won in events:
+            key = (dt.strftime("%Y-%m-%d %H"), mi)
+            buckets.setdefault(key, []).append(won)
+        out: list[dict] = []
+        for (day_h, mi), votes in buckets.items():
+            won = sum(1 for v in votes if v) >= (len(votes) / 2)
+            try:
+                dt = datetime.strptime(day_h, "%Y-%m-%d %H").replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            out.append(
+                {
+                    "date": dt,
+                    "map_index": mi,
+                    "map_name": MAP_NAMES.get(mi, f"Карта #{mi}"),
+                    "won": won,
+                    "votes": len(votes),
+                }
+            )
+        out.sort(key=lambda r: r["date"])
+        return out[-limit:]
 
     def get_team_standings(self, limit: int = 15) -> list[TeamStanding]:
         rows: list[TeamStanding] = []
@@ -1364,6 +1496,10 @@ class SaveGame:
                 tier_flag = int(item[7] or 0) if item[7] is not None else 0
             except (TypeError, ValueError):
                 tier_flag = 0
+            available_from = self._ts_to_dt(item[8] if len(item) > 8 else None)
+            # Ignore sentinel / epoch junk
+            if available_from and available_from.year < 2020:
+                available_from = None
             teams = [str(t) for t in item[11]] if isinstance(item[11], list) else []
             deals: list[SponsorDeal] = []
             if isinstance(item[10], list):
@@ -1408,6 +1544,7 @@ class SaveGame:
                     teams=teams,
                     deals=deals,
                     is_ours=sid in our_ids,
+                    available_from=available_from,
                 )
             )
 
@@ -1418,6 +1555,8 @@ class SaveGame:
 
     def estimate_sponsor_accept_chance(self, sponsor: SponsorProfile) -> int:
         """Эвристика шанса подписать/улучшить спонсора (0–95%)."""
+        if not sponsor.is_available(self.current_date):
+            return 0
         power = self.team_power()
         roster = self.get_roster()
         avg_pr = (
@@ -1514,6 +1653,21 @@ class SaveGame:
                     salary = int(record[11][3] or 0)
                 except (TypeError, ValueError):
                     salary = 0
+            contract_start = None
+            contract_end = None
+            transfer_unlock = None
+            transfer_locked = False
+            if isinstance(record[11], list) and record[11]:
+                contract_start = self._ts_to_dt(
+                    record[11][1] if len(record[11]) > 1 else None
+                )
+                contract_end = self._ts_to_dt(
+                    record[11][2] if len(record[11]) > 2 else None
+                )
+            if contract_start:
+                transfer_unlock = contract_start + timedelta(days=TRANSFER_LOCK_DAYS)
+                if self.current_date and transfer_unlock > self.current_date:
+                    transfer_locked = True
             staff.append(
                 StaffProfile(
                     uid=str(record[0]),
@@ -1526,6 +1680,10 @@ class SaveGame:
                     staff_type=int(record[18] or 0),
                     salary=salary,
                     skills=skills,
+                    contract_start=contract_start,
+                    contract_end=contract_end,
+                    transfer_unlock=transfer_unlock,
+                    transfer_locked=transfer_locked,
                 )
             )
         return staff
@@ -1551,17 +1709,25 @@ class SaveGame:
             expires = None
             if entry[1] is not None and hasattr(entry[1], "seconds"):
                 expires = datetime.fromtimestamp(entry[1].seconds, tz=timezone.utc)
+            salary = int(entry[7] or 0)
+            # entry[18]: for FA hires this is often their counter salary ask (not a transfer fee)
+            raw_18 = int(entry[18] or 0) if len(entry) > 18 else 0
+            round_n = int(entry[17] or 0) if len(entry) > 17 else 0
+            counter_salary = raw_18 if round_n > 0 and raw_18 > salary else 0
+            fee = 0 if counter_salary else raw_18
             offers.append(
                 ContractOffer(
                     person_key=str(entry[3]),
                     team=str(entry[5] or ""),
-                    salary=int(entry[7] or 0),
+                    salary=salary,
                     months=int(entry[2] or 0),
-                    fee=int(entry[18] or 0) if len(entry) > 18 else 0,
+                    fee=fee,
                     is_active=bool(entry[11]) if len(entry) > 11 else False,
                     email_uuid=str(entry[15] or ""),
-                    negotiation_round=int(entry[17] or 0) if len(entry) > 17 else 0,
+                    negotiation_round=round_n,
                     expires=expires,
+                    counter_salary=counter_salary,
+                    we_initiated=True,
                 )
             )
         return offers

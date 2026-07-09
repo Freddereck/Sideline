@@ -99,7 +99,12 @@ def analyze_all_people_section(save: SaveGame) -> list[Recommendation]:
     """Optional combined people audit for overview."""
     people = evaluate_all_people(save)
     recs: list[Recommendation] = []
-    hot = [p for p in people if p.verdict in ("REPLACE", "SELL", "RENEGOTIATE", "TRAIN")]
+    hot = [
+        p
+        for p in people
+        if p.verdict in ("REPLACE", "SELL", "RENEGOTIATE", "TRAIN")
+        or (p.verdict == "DELAY" and not p.meta.get("locked"))
+    ]
     for person in hot[:8]:
         recs.append(
             Recommendation(
